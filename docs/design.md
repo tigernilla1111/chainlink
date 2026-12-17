@@ -161,6 +161,7 @@ pub struct BlockNode {
     pub id:         BlockId,
     pub block:      Arc<Block>,
     pub total_work: U256,                 // parent's total_work + this block's work
+    pub arrival:    u64,                  // how many blocks were stored before it
     pub children:   SmallVec<[BlockId; 2]>,
     pub state:      Option<ChainState>,   // None below the finality horizon
 }
@@ -223,13 +224,12 @@ flowchart LR
 ```rust
 pub struct BlockStore {
     nodes:         HashMap<BlockId, BlockNode>,
-    by_height:     BTreeMap<u64, SmallVec<[BlockId; 2]>>,
     tips:          HashSet<BlockId>,
     invalid:       HashSet<BlockId>,    // capped, oldest dropped first
     invalid_order: VecDeque<BlockId>,   // the same IDs oldest first, for the cap
     orphans:       HashMap<BlockId, Vec<(Arc<Block>, u64, usize)>>,   // keyed by the missing parent; when each was held, its encoded size
     orphan_bytes:  usize,
-    finalized:     BlockId,
+    arrivals:      u64,                 // how many blocks have been stored
 }
 
 pub struct ChainManager {
@@ -239,7 +239,7 @@ pub struct ChainManager {
 }
 ```
 
-`find_fork_point` relies on the store having a single root, the block it was created with (genesis, whose total work is its own work). Every other block is inserted under a stored parent at that parent's height + 1, so walking parents from any two stored blocks meets.
+`find_fork_point` relies on the store having a single root: the block it was created with (genesis, whose total work is its own work) until pruning drops the blocks more than `R` below the horizon (§6), then the lowest block kept, which is on the best chain. Every other block is inserted under a stored parent at that parent's height + 1, so walking parents from any two stored blocks meets.
 
 ## 4. Accepting a block
 
@@ -254,7 +254,9 @@ Checks run cheapest first so bad blocks are rejected early, with one exception: 
 | 5 | Header vs parent | Height is parent + 1 (the store checks it before step 7, since `apply_block` asserts it), timestamp after the median of the last `MEDIAN_BLOCKS` timestamps ending at the parent (fewer near genesis); the median is `sorted[n / 2]`, the upper middle for an even count |
 | 6 | Txs on their own | Format (a post or comment body is non-empty UTF-8), body size, signatures (`verify_strict`) |
 | 7 | Txs against state | Applied in block order (below), each within its height window |
-| 8 | Commit | Insert, update tips, fork choice, prune |
+| 8 | Commit | Insert, update tips, fork choice. Pruning waits until the orphans the block released are stored too (§6) |
+
+At step 4 a parent is below the horizon when it has no state, that is, when it was below the horizon at the last prune (§6), not when its height is below the horizon now: while one arrival's orphans are stored, the horizon can rise past a parent that keeps its state until the prune. For example, when block 4 releases §6's chains S and T and all of T is stored before S's second block, the horizon rises to 6, past S's first block at height 5, but that block keeps its state, so the rest of S is stored on it.
 
 Only step 7 needs the parent's state. It also checks each tx's height window, `height ≤ valid_until_height ≤ height + TX_TTL` (`Tx::in_window`), because that bound is what lets `seen_txs` entries expire (§8); block building gets it through `apply_tx`, and the mempool runs the same check on arrival with the best height + 1 (§7).
 
@@ -271,13 +273,13 @@ A tx meets these checks, and the step 6 ones, at up to three moments: on arrival
 
 **What gets remembered as invalid.** Only failures that follow from the header, or from txs that match its `tx_root`: a failed header-vs-parent check, or a tx breaking a rule. A body that doesn't match `tx_root` may be a peer's doing, and a timestamp ahead of the local clock may just be early, so those blocks can be tried again. A header with the wrong difficulty or too little work isn't remembered either: checking it again costs the one hash that looking up its ID would, and remembering it would let anyone push real entries out of the set for free. `tx_root` uses a merkle tree that never duplicates a leaf, so two different tx lists can't share a root, and its leaves cover the signatures, so a peer can't swap one under an unchanged root. The set holds 4,096 IDs, oldest dropped first ([decisions](decisions.md)).
 
-**Orphans** (blocks whose parent hasn't arrived) are held keyed by the missing parent. When that parent is accepted, its orphans are processed, and theirs in turn; if it turns out invalid, they are marked invalid with it, since a child of an invalid block is invalid. The pool is capped by total bytes (16 MB), count per parent (4, [decisions](decisions.md)) and age (60 s, checked as each block arrives, with the clock the caller passes), each dropping the oldest first, and step 2 makes every orphan carry real work and the body its header commits to, so a copy with a forged body can't take an honest block's place in the pool (§11).
+**Orphans** (blocks whose parent hasn't arrived) are held keyed by the missing parent. When that parent is accepted, its orphans are processed, and theirs in turn; if it turns out invalid, they are marked invalid with it, since a child of an invalid block is invalid. If it is dropped at step 4, they are dropped with it and not remembered. For example, with the best tip at 26, a block on block 1 is dropped at step 4, and so is a block waiting on it. The pool is capped by total bytes (16 MB), count per parent (4, [decisions](decisions.md)) and age (60 s, checked as each block arrives, with the clock the caller passes), each dropping the oldest first, and step 2 makes every orphan carry real work and the body its header commits to, so a copy with a forged body can't take an honest block's place in the pool (§11).
 
 ## 5. Fork choice and reorg
 
 ```rust
 fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockId {
-    // Computes its work, adds it to its parent's children, by_height and tips, and removes the parent from tips.
+    // Computes its work, adds it to its parent's children and tips, and removes the parent from tips.
     let id = self.store.insert(block, state).expect("validated, so insert can't fail");
 
     // Switch only on strictly more work. On a tie the first one seen wins,
@@ -289,7 +291,6 @@ fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockI
         self.best = id;
         self.mempool.on_reorg(&disconnected, &connected);
     }
-    self.prune();
     id
 }
 
@@ -324,10 +325,10 @@ What happens to a tx that the old best included, depending on whether the new be
 
 ## 6. Pruning
 
-After every block, `prune` does three things:
+Once an arriving block is stored, with every orphan it released (§4), `prune` does three things:
 
 1. **Drops dead forks.** Switching to a fork replaces every best-chain block after its fork point. The node never replaces more than `FINALITY_DEPTH` blocks, so a fork whose fork point is below the horizon can never win, however long it grows.
-2. **Caps the number of forks.** If more than `MAX_TIPS` remain, the ones with the least work go first, since they're the least likely to win.
+2. **Caps the number of forks.** If more than `MAX_TIPS` remain, the ones with the least work go first, since they're the least likely to win. On a tie the one seen last goes. For example, with 64 forks tracked, a 65th with the same work as the weakest is dropped as it arrives, while a 65th with more work stays and the last seen of the weakest goes.
 3. **Moves the finalized point up.** Snapshots below the horizon are dropped, and so are blocks more than `R` below it.
 
 For example, with the best tip at 100 and `FINALITY_DEPTH` = 24, the horizon is 76:
@@ -355,32 +356,37 @@ flowchart LR
 
 Forks die as the chain grows. If A hasn't pulled ahead by the time the best tip reaches 123, the horizon passes 98 and A is dropped too.
 
+`prune` runs once for an arrival and the orphans it released, not after each block. For example, blocks 1 to 3 are stored, block 4 is missing, and two chains wait on it as orphans: S, 30 blocks long, and T, 26. When block 4 arrives, all 57 blocks are stored, S's tip at height 34 is best and the horizon is 10, so T, whose fork point is block 4, is dropped. Until that `prune` the node holds everything the arrival released, which can be more than `MAX_TIPS` tips.
+
 ```rust
 fn prune(&mut self) {
     let horizon = self.height(self.best).saturating_sub(FINALITY_DEPTH);
+    // The best chain's block at the horizon: ancestor_at gives a block's ancestor at a height,
+    // or the block itself if it is no higher.
+    let at_horizon = self.ancestor_at(self.best, horizon);
 
-    // 1. Drop dead forks: fork point below the horizon.
-    let dead: Vec<_> = self.store.tips.iter().copied()
-        .filter(|&t| t != self.best)
-        .filter(|&t| self.height(self.store.find_fork_point(t, self.best).expect("both are stored")) < horizon)
-        .collect();
-    for tip in dead { self.store.drop_branch(tip); }
+    // 1. Dead forks: fork point below the horizon, so the chain misses at_horizon.
+    let (mut live, dead): (Vec<_>, Vec<_>) = self.store.tips.iter()
+        .partition(|&&t| self.ancestor_at(t, horizon) == at_horizon);
 
-    // 2. Too many forks: drop the ones with the least work.
-    while self.store.tips.len() > MAX_TIPS {
-        let weakest = self.store.tips.iter().copied()
-            .filter(|&t| t != self.best)
-            .min_by_key(|&t| self.work(t))
-            .expect("more than MAX_TIPS tips, so one isn't best");
-        self.store.drop_branch(weakest);
+    // 2. Too many forks: keep the MAX_TIPS with the most work, the ones seen first on a tie.
+    live.sort_by_cached_key(|&t| {
+        let node = &self.store.nodes[&t];
+        (Reverse(node.total_work), node.arrival)   // best sorts first
+    });
+    for tip in dead.into_iter().chain(live.into_iter().skip(MAX_TIPS)) {
+        self.store.drop_branch(tip);
     }
 
-    // 3. Drop snapshots below the horizon, and blocks more than R below it.
-    self.store.advance_finalized(horizon);
+    // 3. Drop snapshots below the horizon, and blocks more than R below it: the blocks below
+    //    the oldest one the horizon's snapshot keeps (§8).
+    let state = self.store.nodes[&at_horizon].state.as_ref().expect("kept from the horizon up");
+    let (_, oldest) = state.blocks.get_min().expect("a state keeps its own block");
+    self.store.advance_finalized(at_horizon, oldest.header.id());
 }
 ```
 
-`drop_branch` deletes a fork's blocks from its tip back to its fork point.
+`drop_branch` deletes a fork's blocks from its tip back to its fork point. When a fork has forked again, it stops at the first block another tip's chain passes through, so each tip takes only the blocks no other tip needs. A fork point is below the horizon exactly when the tip's chain misses the best chain's block at the horizon, so step 1 walks each tip's parents down to the horizon's height and compares the block there with the best chain's. `advance_finalized` drops the states below the best chain's block at the horizon and the blocks below the oldest one the horizon's state keeps (§8).
 
 A dead fork with nearly as much work as the best chain is a warning sign, usually of a partition or a miner that kept mining offline. Log it; recovering from it is [open question 5](decisions.md#open).
 
@@ -431,7 +437,7 @@ flowchart LR
   inc["100: T included"] --> kept["101–220: a replay is<br/>rejected by seen_txs"] --> drop["221: T's entry dropped;<br/>a replay has expired"]
 ```
 
-Nothing is stored on disk. A later restart cache would keep the blocks already in memory, so it won't keep anything longer. In the worst case those blocks hold about 2.6 GB ((`R` + `FINALITY_DEPTH`) × 128 KB), plus per-item overhead in the state maps; measure it in Phase 1.
+Nothing is stored on disk. A later restart cache would keep the blocks already in memory, so it won't keep anything longer. In the worst case those blocks hold about 2.6 GB ((`R` + `FINALITY_DEPTH` + 1) × 128 KB), plus per-item overhead in the state maps; measure it in Phase 1.
 
 `Delete` is valid if the target is in this fork's state and not yet deleted, and the tx is signed by the target's author. It sets `deleted = true` and empties the body in the state. A deleted post or comment stays as a marker, so replies under it keep their place and one user can't wipe out other people's replies. A reply to a deleted item is allowed: a delete hides a body, it doesn't close the thread, which stays open until its post ages out.
 

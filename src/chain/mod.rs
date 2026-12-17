@@ -24,6 +24,9 @@ pub const TX_TTL: u64 = 120;
 // The state's block ring relies on it: advancing looks up block `h − TX_TTL − 1` in the last
 // `R + 1` blocks.
 const _: () = assert!(TX_TTL <= R);
+/// Deepest reorg a node will follow, in blocks: 12 minutes. The value is provisional. See design
+/// §1 and §6.
+pub const FINALITY_DEPTH: u64 = 24;
 /// The fixed difficulty, 2^22 expected hashes per block. Every header must carry it until
 /// Phase 2's per-block retarget replaces the equality check in `validate`. Under `cargo test` it
 /// is 2^4, so a test block mines in about 16 hashes: a debug build hashes at about 0.12 MH/s, and

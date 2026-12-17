@@ -1,6 +1,7 @@
-//! The tree of stored blocks, each with its total work and state snapshot, plus the tips, the
-//! fork point of any two blocks, the orphans waiting on a parent and the IDs of blocks that
-//! failed. See design §3, §4 and §5.
+//! The tree of stored blocks, each with its total work and, from the horizon up, its state
+//! snapshot, plus the tips, the fork point of any two blocks, the orphans waiting on a parent,
+//! the IDs of blocks that failed and what pruning drops: forks, old states and old blocks. See
+//! design §3, §4, §5 and §6.
 
 // std collections (not imbl): imbl's get_mut needs Clone, and BlockNode isn't.
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,9 +30,11 @@ pub struct BlockNode {
     pub block: Arc<Block>,
     /// Parent's `total_work` + this block's work.
     pub total_work: U256,
+    /// How many blocks were stored before this one, so of two blocks the lower was seen first.
+    /// See design §6.
+    pub arrival: u64,
     pub children: SmallVec<[BlockId; 2]>,
-    /// The state after this block, or None below the finality horizon. Pruning isn't built yet,
-    /// so every stored block has one. See design §6.
+    /// The state after this block, or None below the finality horizon. See design §6.
     pub state: Option<ChainState>,
 }
 
@@ -56,6 +59,8 @@ pub struct BlockStore {
     /// its encoded size.
     orphans: HashMap<BlockId, Vec<(Arc<Block>, u64, usize)>>,
     orphan_bytes: usize,
+    /// How many blocks have been stored, dropped ones included: the next block's `arrival`.
+    arrivals: u64,
 }
 
 impl BlockStore {
@@ -68,6 +73,7 @@ impl BlockStore {
             id,
             block: genesis,
             total_work,
+            arrival: 0,
             children: SmallVec::new(),
             state: Some(state),
         };
@@ -78,6 +84,7 @@ impl BlockStore {
             invalid_order: VecDeque::new(),
             orphans: HashMap::new(),
             orphan_bytes: 0,
+            arrivals: 1,
         }
     }
 
@@ -122,10 +129,12 @@ impl BlockStore {
                 id,
                 block,
                 total_work,
+                arrival: self.arrivals,
                 children: SmallVec::new(),
                 state: Some(state),
             },
         );
+        self.arrivals += 1;
         Ok(id)
     }
 
@@ -136,6 +145,60 @@ impl BlockStore {
     /// Blocks with no children.
     pub fn tips(&self) -> &HashSet<BlockId> {
         &self.tips
+    }
+
+    /// Removes a tip and its ancestors back to, but not including, the first block with another
+    /// child. That block keeps a child, so no block becomes a tip. Panics if `tip` isn't a tip or
+    /// is the only one. See design §6.
+    pub fn drop_branch(&mut self, tip: BlockId) {
+        assert!(self.tips.remove(&tip), "drop_branch takes a tip");
+        let mut id = tip;
+        loop {
+            let node = self
+                .nodes
+                .remove(&id)
+                .expect("a tip and its ancestors are stored");
+            let parent_id = node.block.header.parent;
+            let parent = self
+                .nodes
+                .get_mut(&parent_id)
+                .expect("another tip's chain shares a block with this one");
+            parent.children.retain(|c| *c != id);
+            if !parent.children.is_empty() {
+                return;
+            }
+            id = parent_id;
+        }
+    }
+
+    /// Drops the states below `at_horizon`, the best chain's block at the finality horizon, and
+    /// the blocks below `oldest`, the oldest block `at_horizon`'s state keeps. It walks down from
+    /// each, which reaches every stored block below it once the dead forks are dropped. Panics if
+    /// either isn't stored. See design §6 and §8.
+    pub fn advance_finalized(&mut self, at_horizon: BlockId, oldest: BlockId) {
+        // Each walk stops at the first block already done, so each state and block goes once.
+        let mut id = self
+            .nodes
+            .get(&at_horizon)
+            .expect("the manager walked the stored best chain to it")
+            .block
+            .header
+            .parent;
+        while let Some(node) = self.nodes.get_mut(&id)
+            && node.state.take().is_some()
+        {
+            id = node.block.header.parent;
+        }
+        let mut id = self
+            .nodes
+            .get(&oldest)
+            .expect("the horizon never moves down, so the blocks its state keeps are stored")
+            .block
+            .header
+            .parent;
+        while let Some(node) = self.nodes.remove(&id) {
+            id = node.block.header.parent;
+        }
     }
 
     /// The last block `a` and `b` have in common. None if either is unknown.
