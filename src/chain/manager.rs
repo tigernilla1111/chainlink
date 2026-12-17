@@ -1,5 +1,6 @@
 //! Accepting a block. Each block ends one of five ways (design §4):
-//! - Dropped (`AlreadySeen`): already stored, held as an orphan or known invalid.
+//! - Dropped (`AlreadySeen`, `BelowHorizon`): already stored, held as an orphan or known
+//!   invalid, or on a parent below the finality horizon.
 //! - Rejected: its header fails, or its body doesn't match the header's root. Not remembered,
 //!   so the same block is checked again if it comes back.
 //! - Held (`Orphaned`): its parent is unknown, so it waits in the orphan pool.
@@ -8,9 +9,12 @@
 //! - Stored (`Stored`): everything else. The best tip has the most work; on a tie, the first
 //!   seen wins.
 //!
-//! A reorg only changes `best`; nothing is undone. Pruning and the mempool come with later
-//! items. See design §4 and §5.
+//! A reorg only changes `best`; nothing is undone. Once an arrival is stored, with the orphans
+//! it released, pruning drops the forks that can never win, the weakest forks past `MAX_TIPS`,
+//! the states below the horizon and the blocks more than `R` below it. The mempool comes with
+//! the roadmap's mempool and block building item. See design §4, §5 and §6.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use primitive_types::U256;
@@ -20,7 +24,11 @@ use crate::chain::state::{ChainState, TxError, apply_block};
 use crate::chain::store::{BlockNode, BlockStore, StoreError};
 use crate::chain::types::BlockId;
 use crate::chain::validate::{BlockError, check_header, check_parent, check_root, check_txs};
-use crate::chain::{GENESIS_ID, MEDIAN_BLOCKS, genesis_block};
+use crate::chain::{FINALITY_DEPTH, GENESIS_ID, MEDIAN_BLOCKS, genesis_block};
+
+/// How many forks the node tracks at once; a node limit, which peers needn't agree on. See
+/// design §1 and §6.
+pub const MAX_TIPS: usize = 64;
 
 pub struct ChainManager {
     store: BlockStore,
@@ -29,12 +37,16 @@ pub struct ChainManager {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accepted {
-    /// Stored, with any orphans it unblocked; `best` may have moved.
+    /// Stored, with any orphans it unblocked; `best` may have moved, and pruning may already
+    /// have dropped the block again.
     Stored,
     /// Held until its parent arrives.
     Orphaned,
     /// Already stored, held as an orphan or known invalid: nothing changed.
     AlreadySeen,
+    /// Its parent is below the finality horizon, where no fork the node would follow can start:
+    /// neither stored nor remembered.
+    BelowHorizon,
 }
 
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
@@ -59,12 +71,13 @@ impl ChainManager {
     }
 
     /// Drops a block already seen, then one whose header fails on its own or whose body misses
-    /// its root, without remembering it; holds one whose parent is unknown; and otherwise checks
-    /// it against its parent and its txs, applies it and stores it, then does the same for the
-    /// orphans it unblocks. `now` is the local clock in Unix seconds, read by the clock check and
-    /// the orphan age cap. A block that fails from here on, or whose parent is known invalid, is
-    /// remembered as invalid without being applied, and so is every orphan waiting on it. See
-    /// design §4.
+    /// its root, without remembering it; holds one whose parent is unknown; drops one whose
+    /// parent is below the finality horizon, again without remembering it; and otherwise checks
+    /// it against its parent and its txs, applies it and stores it, does the same for the orphans
+    /// it unblocks, then prunes. `now` is the local clock in Unix seconds, read by the clock check
+    /// and the orphan age cap. A block that fails from here on, or whose parent is known invalid,
+    /// is remembered as invalid without being applied, and so is every orphan waiting on it. See
+    /// design §4 and §6.
     pub fn accept(&mut self, block: Arc<Block>, now: u64) -> Result<Accepted, ValidationError> {
         self.store.drop_expired_orphans(now);
         let id = block.header.id();
@@ -86,13 +99,22 @@ impl ChainManager {
             self.apply_and_store(block)
         };
         self.settle(id, result.is_ok());
-        result.map(|()| Accepted::Stored)
+        // Once per arrival, not per block: pruning between the blocks one arrival releases would
+        // let the order they were held in, not their work, decide which chain is kept. See
+        // design §6.
+        if result == Ok(Accepted::Stored) {
+            self.prune();
+        }
+        result
     }
 
     /// Marks `id` invalid if it failed, then works down through the orphans waiting on it: those
     /// under a stored block are applied and stored, those under a failed one are marked with it,
-    /// since a child of an invalid block is invalid. A work-list, not recursion: a chain of
-    /// orphans can be as long as the pool allows. See design §4.
+    /// since a child of an invalid block is invalid, and those under a block dropped below the
+    /// horizon are dropped with it, unmarked. A work-list, not recursion: a chain of orphans can
+    /// be as long as the pool allows. It is a stack: a block's own orphans are stored in the
+    /// order held, then the chains under them, last held first; the roadmap's item on releasing
+    /// orphans in the order held changes that. See design §4.
     fn settle(&mut self, id: BlockId, ok: bool) {
         let mut settled = vec![(id, ok)];
         while let Some((parent, parent_ok)) = settled.pop() {
@@ -107,22 +129,30 @@ impl ChainManager {
         }
     }
 
-    /// Checks a block whose parent is stored against it, height then timestamp, and its txs on
-    /// their own, then builds its state on the parent's and stores it. A failed check or apply
-    /// stores nothing, and the caller remembers the block: every failure here is one that follows
-    /// from the header or from txs it committed to, since the header and the root were checked
-    /// before the block could get here. See design §4, steps 5 to 8.
-    fn apply_and_store(&mut self, block: Arc<Block>) -> Result<(), ValidationError> {
+    /// Drops a block whose parent has no state to build on, before any check that would
+    /// remember it: the parent is below the finality horizon, or isn't stored because it was
+    /// itself dropped this way. Otherwise checks the block against its parent, height then
+    /// timestamp, and its txs on their own, then builds its state on the parent's and stores it.
+    /// A failed check or apply stores nothing, and the caller remembers the block: every failure
+    /// here is one that follows from the header or from txs it committed to, since the header and
+    /// the root were checked before the block could get here. See design §4, steps 4 to 8.
+    fn apply_and_store(&mut self, block: Arc<Block>) -> Result<Accepted, ValidationError> {
+        // The parent's state, not its height: while one arrival's orphans are stored, the horizon
+        // can rise past a parent that keeps its state until the prune, and a height test would
+        // drop whichever chain is stored second, whatever its work. See design §4.
+        let parent_state = self
+            .store
+            .get(block.header.parent)
+            .and_then(|parent| parent.state.as_ref());
+        let Some(parent_state) = parent_state else {
+            return Ok(Accepted::BelowHorizon);
+        };
         let parent = self.store.parent_of(&block)?;
         check_parent(&block.header, &self.recent_timestamps(parent))?;
         check_txs(&block)?;
-        let parent_state = parent
-            .state
-            .as_ref()
-            .expect("every stored block keeps its state until pruning lands");
         let state = apply_block(parent_state, &block)?;
         self.on_new_valid_block(block, state);
-        Ok(())
+        Ok(Accepted::Stored)
     }
 
     /// `parent`'s timestamp, then its ancestors', newest first, at most `MEDIAN_BLOCKS` of them
@@ -149,6 +179,57 @@ impl ChainManager {
         id
     }
 
+    /// Drops the forks that can never win, then the weakest forks past `MAX_TIPS`, the one seen
+    /// last on a tie, then the states below the horizon and the blocks more than `R` below it. A
+    /// dropped state is never rebuilt, which is safe while the horizon never moves down: every
+    /// block has the same work, so the best height only rises, until Phase 2's retarget. Logging
+    /// a dead fork with nearly the best chain's work comes with Phase 2's fork measurements. See
+    /// design §6.
+    fn prune(&mut self) {
+        let horizon = self.height(self.best).saturating_sub(FINALITY_DEPTH);
+        let at_horizon = self.ancestor_at(self.best, horizon);
+
+        // A fork whose fork point is below the horizon doesn't pass through the best chain's
+        // block there. Each tip gets one walk down to the horizon's height and the cap one sort:
+        // an arrival can release as many tips as the orphan pool holds, so nothing here may scan
+        // the best chain or the other tips once per tip.
+        let (mut live, dead): (Vec<BlockId>, Vec<BlockId>) = self
+            .store
+            .tips()
+            .iter()
+            .partition(|&&tip| self.ancestor_at(tip, horizon) == at_horizon);
+        // Most work first, then first seen, so `best` sorts first and is never past the cap.
+        live.sort_by_cached_key(|&tip| {
+            let node = self.store.get(tip).expect("a tip is stored");
+            (Reverse(node.total_work), node.arrival)
+        });
+        for tip in dead.into_iter().chain(live.into_iter().skip(MAX_TIPS)) {
+            self.store.drop_branch(tip);
+        }
+
+        // The horizon's state keeps its last `R + 1` blocks, so its oldest is the lowest block
+        // still needed. See design §8.
+        let state = self.store.get(at_horizon).expect("stored").state.as_ref();
+        let state = state.expect("the horizon never moves down, so its block keeps its state");
+        let (_, oldest) = state.blocks.get_min().expect("a state keeps its own block");
+        self.store.advance_finalized(at_horizon, oldest.header.id());
+    }
+
+    /// `id`'s ancestor at `height`, or `id` itself if it is no higher. Panics if `height` is below
+    /// the lowest stored block, which the horizon never is.
+    fn ancestor_at(&self, id: BlockId, height: u64) -> BlockId {
+        std::iter::successors(self.store.get(id), |node| {
+            self.store.get(node.block.header.parent)
+        })
+        .find(|node| node.block.header.height <= height)
+        .expect("the horizon is at or above the lowest stored block")
+        .id
+    }
+
+    fn height(&self, id: BlockId) -> u64 {
+        self.store.get(id).expect("stored").block.header.height
+    }
+
     fn work(&self, id: BlockId) -> U256 {
         self.store.get(id).expect("stored").total_work
     }
@@ -161,6 +242,7 @@ mod tests {
 
     use bytes::Bytes;
     use ed25519_dalek::{Signer, SigningKey};
+    use imbl::OrdMap;
     use rand::rngs::StdRng;
     use rand::seq::{IndexedRandom, SliceRandom};
     use rand::{Rng, SeedableRng};
@@ -196,7 +278,7 @@ mod tests {
 
     /// A header on `parent` at `height` committing to `txs`, a second a block: after its parent
     /// chain's median, and within `MAX_TIMESTAMP_AHEAD` of `NOW` up to height 162 (`NOW` is
-    /// genesis + 30, and `MAX_TIMESTAMP_AHEAD` is 132), where the trees here reach at most 100.
+    /// genesis + 30, and `MAX_TIMESTAMP_AHEAD` is 132), where the trees here reach at most 150.
     fn header(parent: BlockId, height: u64, txs: &[Tx]) -> BlockHeader {
         BlockHeader {
             parent,
@@ -231,6 +313,12 @@ mod tests {
         mine(header(parent, height, &txs), txs)
     }
 
+    /// A block with one post of its own, numbered `k`, so blocks on one parent differ and every
+    /// fork has its own state.
+    fn sibling(parent: BlockId, height: u64, k: u64) -> Arc<Block> {
+        block(parent, height, vec![post(A, height + TX_TTL, k)])
+    }
+
     /// A tree's blocks, parents first: each goes on the last one half the time, else on any
     /// earlier block, with one post of its own so every fork has its own state.
     fn random_blocks(seed: u64, n: usize) -> Vec<Arc<Block>> {
@@ -243,36 +331,94 @@ mod tests {
                 blocks.choose(&mut rng).unwrap()
             };
             let (parent, height) = (parent.header.id(), parent.header.height + 1);
-            let txs = vec![post(A, height + TX_TTL, k)];
-            blocks.push(block(parent, height, txs));
+            blocks.push(sibling(parent, height, k));
         }
         blocks.split_off(1)
     }
 
-    /// Accepts the blocks of `random_blocks` in order. `check` runs on genesis alone and after
-    /// each accept, with the IDs in order. Returns how often the best tip moved to a fork and how
-    /// often a new tip tied the best's work.
+    /// Accepts a tree block by block: each goes on the last one 85 times in 100, which makes the
+    /// best chain taller than FINALITY_DEPTH, else on any stored block at or above the horizon,
+    /// the only blocks a new one is stored on. `check` runs on genesis alone and after each
+    /// accept, with every ID so far in order. Returns how often the best tip moved to a fork and
+    /// how often a new tip tied the best's work.
     fn random_tree(
         seed: u64,
         n: usize,
         mut check: impl FnMut(&ChainManager, &[BlockId]),
     ) -> (usize, usize) {
+        let mut rng = StdRng::seed_from_u64(seed);
         let mut manager = ChainManager::new();
         let mut ids = vec![GENESIS_ID];
         let (mut reorgs, mut ties) = (0, 0);
         check(&manager, &ids);
-        let blocks = random_blocks(seed, n);
-        for (k, block) in (1..).zip(blocks) {
-            let before = manager.best;
+        for k in 1..=n as u64 {
+            let parent = if rng.random_bool(0.85) {
+                *ids.last().unwrap()
+            } else {
+                let horizon = manager.height(manager.best).saturating_sub(FINALITY_DEPTH);
+                let live: Vec<BlockId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let node = manager.store.get(id);
+                        node.is_some_and(|node| node.block.header.height >= horizon)
+                    })
+                    .collect();
+                *live.choose(&mut rng).unwrap()
+            };
+            let height = manager.height(parent) + 1;
+            let block = sibling(parent, height, k);
             let id = block.header.id();
-            let outcome = manager.accept(Arc::clone(&block), NOW);
+            // Read first: a reorg can lift the horizon past the old best's fork point and drop it.
+            let (before, before_work) = (manager.best, manager.work(manager.best));
+            let outcome = manager.accept(block, NOW);
             assert_eq!(outcome, Ok(Accepted::Stored), "seed {seed}, block {k}");
-            ties += (manager.work(id) == manager.work(before)) as usize;
-            reorgs += (manager.best != before && block.header.parent != before) as usize;
+            ties += (manager.work(id) == before_work) as usize;
+            reorgs += (manager.best != before && parent != before) as usize;
             ids.push(id);
             check(&manager, &ids);
         }
+        assert!(
+            manager.height(manager.best) > FINALITY_DEPTH,
+            "seed {seed} never grew taller than FINALITY_DEPTH"
+        );
+        assert!(
+            ids.iter().any(|&id| manager.store.get(id).is_none()),
+            "seed {seed} never dropped a fork"
+        );
         (reorgs, ties)
+    }
+
+    /// Accepts an empty block on `parent` at each of `heights` in turn, each on the one before.
+    /// Returns their IDs.
+    fn extend(
+        manager: &mut ChainManager,
+        mut parent: BlockId,
+        heights: std::ops::RangeInclusive<u64>,
+    ) -> Vec<BlockId> {
+        heights
+            .map(|height| {
+                let b = block(parent, height, vec![]);
+                parent = b.header.id();
+                assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+                parent
+            })
+            .collect()
+    }
+
+    /// A manager tracking `MAX_TIPS` children of genesis, the first of them the best tip, and
+    /// their IDs in the order seen.
+    fn max_tips() -> (ChainManager, Vec<BlockId>) {
+        let mut manager = ChainManager::new();
+        let ids = (0..MAX_TIPS as u64)
+            .map(|k| {
+                let b = sibling(GENESIS_ID, 1, k);
+                let id = b.header.id();
+                assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+                id
+            })
+            .collect();
+        (manager, ids)
     }
 
     /// From `id` down to block 1, both included.
@@ -288,7 +434,7 @@ mod tests {
     #[test]
     fn best_is_the_first_seen_tip_with_the_most_work() {
         for seed in 0..3 {
-            let (reorgs, ties) = random_tree(seed, 100, |manager, ids| {
+            let (reorgs, ties) = random_tree(seed, 150, |manager, ids| {
                 let n = ids.len() - 1;
                 let tips = manager.store.tips();
                 let most = tips.iter().map(|&t| manager.work(t)).max().unwrap();
@@ -305,7 +451,7 @@ mod tests {
     #[test]
     fn best_state_matches_a_replay_along_the_best_chain() {
         for seed in 0..3 {
-            let (reorgs, _) = random_tree(seed, 100, |manager, ids| {
+            let (reorgs, _) = random_tree(seed, 150, |manager, ids| {
                 let n = ids.len() - 1;
                 let store = &manager.store;
                 let replayed = ancestors(store, manager.best)
@@ -345,6 +491,12 @@ mod tests {
                 let outcome = in_order.accept(Arc::clone(block), NOW);
                 assert_eq!(outcome, Ok(Accepted::Stored), "seed {seed}, block {k}");
             }
+            // No taller than FINALITY_DEPTH, and 60 blocks can't make more than MAX_TIPS tips, so
+            // pruning drops nothing in either order.
+            assert!(
+                in_order.height(in_order.best) <= FINALITY_DEPTH,
+                "seed {seed}: the tree is taller than FINALITY_DEPTH"
+            );
             // Every block has the same work, so a tie would make the best tip depend on arrival
             // order; these seeds have none.
             assert_eq!(
@@ -744,5 +896,228 @@ mod tests {
         assert!(manager.store.get(x_id).is_some());
         assert_eq!(manager.store.tips(), &HashSet::from([y_id]));
         assert_eq!(manager.best, y_id);
+    }
+
+    #[test]
+    fn a_fork_is_dropped_exactly_when_its_fork_point_falls_below_the_horizon() {
+        let mut manager = ChainManager::new();
+        // Best at FINALITY_DEPTH + 1: the horizon is block 1.
+        let b = extend(&mut manager, GENESIS_ID, 1..=FINALITY_DEPTH + 1);
+        let tip = *b.last().unwrap();
+        // A fork on block 1 that forks again, so the first tip's drop has to stop at x1 and the
+        // second's has to walk through it.
+        let x1 = sibling(b[0], 2, 0);
+        let x1_id = x1.header.id();
+        let fork = [x1, sibling(x1_id, 3, 0), sibling(x1_id, 3, 1)];
+        let x: Vec<BlockId> = fork.iter().map(|block| block.header.id()).collect();
+        for block in fork {
+            assert_eq!(manager.accept(block, NOW), Ok(Accepted::Stored));
+        }
+        assert_eq!(manager.store.tips(), &HashSet::from([x[1], x[2], tip]));
+
+        let next = extend(&mut manager, tip, FINALITY_DEPTH + 2..=FINALITY_DEPTH + 2)[0];
+        assert_eq!(manager.store.tips(), &HashSet::from([next]));
+        assert!(x.iter().all(|&id| manager.store.get(id).is_none()));
+        assert_eq!(manager.store.get(b[0]).unwrap().children.as_slice(), [b[1]]);
+    }
+
+    #[test]
+    fn a_fork_whose_tip_one_arrival_leaves_below_the_horizon_is_dropped() {
+        let mut manager = ChainManager::new();
+        let b = extend(&mut manager, GENESIS_ID, 1..=FINALITY_DEPTH + 1);
+        // On block 1, the horizon, so the fork is live, with its tip at height 2.
+        let x = sibling(b[0], 2, 0);
+        assert_eq!(manager.accept(x, NOW), Ok(Accepted::Stored));
+        let next = block(*b.last().unwrap(), FINALITY_DEPTH + 2, vec![]);
+        let released = block(next.header.id(), FINALITY_DEPTH + 3, vec![]);
+        let released_id = released.header.id();
+        assert_eq!(manager.accept(released, NOW), Ok(Accepted::Orphaned));
+
+        // The block after the best tip releases its child, so the horizon is at block 3 when the
+        // fork is checked, past its tip. A block arriving alone lifts the horizon one block, which
+        // can reach a live fork's tip but not pass it.
+        assert_eq!(manager.accept(next, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.store.tips(), &HashSet::from([released_id]));
+    }
+
+    #[test]
+    fn a_block_on_a_parent_below_the_horizon_and_its_orphans_are_dropped_and_not_remembered() {
+        let mut manager = ChainManager::new();
+        // Best at FINALITY_DEPTH + 2: block 2 is at the horizon and block 1 just below it.
+        let b = extend(&mut manager, GENESIS_ID, 1..=FINALITY_DEPTH + 2);
+        // At the wrong height too, which would be remembered if the height were checked first.
+        // See design §4.
+        let x = block(b[0], 5, vec![]);
+        let c = block(x.header.id(), 6, vec![]);
+        assert_eq!(manager.accept(Arc::clone(&c), NOW), Ok(Accepted::Orphaned));
+
+        assert_eq!(
+            manager.accept(Arc::clone(&x), NOW),
+            Ok(Accepted::BelowHorizon)
+        );
+        // Not remembered, or it would be already seen.
+        assert_eq!(manager.accept(x, NOW), Ok(Accepted::BelowHorizon));
+        // Neither marked invalid nor left in the pool, or it would be already seen.
+        assert_eq!(manager.accept(c, NOW), Ok(Accepted::Orphaned));
+
+        let at = sibling(b[1], 3, 0);
+        assert_eq!(manager.accept(at, NOW), Ok(Accepted::Stored));
+    }
+
+    #[test]
+    fn the_fork_cap_drops_the_least_work_tip_and_the_last_seen_on_a_tie() {
+        let (mut manager, e) = max_tips();
+        let tips = |ids: &[BlockId]| ids.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(manager.store.tips(), &tips(&e));
+
+        // A 65th tip with the same work as the rest: the last seen goes, which is the new one.
+        let tied = sibling(GENESIS_ID, 1, MAX_TIPS as u64);
+        assert_eq!(manager.accept(tied, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.store.tips(), &tips(&e));
+
+        // Two children of the best tip. The first takes its place among the tips; the second is a
+        // 65th tip with more work than the 63 at height 1, so the last seen of those goes.
+        let f = sibling(e[0], 2, 0);
+        let f_id = f.header.id();
+        let g = sibling(e[0], 2, 1);
+        let g_id = g.header.id();
+        assert_eq!(manager.accept(f, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.accept(g, NOW), Ok(Accepted::Stored));
+        let kept = [&e[1..MAX_TIPS - 1], &[f_id, g_id]].concat();
+        assert_eq!(manager.store.tips(), &tips(&kept));
+    }
+
+    #[test]
+    fn dead_forks_are_dropped_before_the_fork_cap_counts_tips() {
+        let mut manager = ChainManager::new();
+        let b = extend(&mut manager, GENESIS_ID, 1..=FINALITY_DEPTH + 1);
+        let (tip, under_tip) = (*b.last().unwrap(), b[b.len() - 2]);
+        // D, a fork on block 1 as tall as the best tip, seen before 62 more children of the block
+        // under that tip: 64 tips of equal work, so a cap that counted D would drop the last of
+        // those children, not D.
+        let d = sibling(b[0], 2, 0);
+        let d_id = d.header.id();
+        assert_eq!(manager.accept(d, NOW), Ok(Accepted::Stored));
+        extend(&mut manager, d_id, 3..=FINALITY_DEPTH + 1);
+        let mut live: Vec<BlockId> = (1..MAX_TIPS as u64 - 1)
+            .map(|k| {
+                let child = sibling(under_tip, FINALITY_DEPTH + 1, k);
+                let id = child.header.id();
+                assert_eq!(manager.accept(child, NOW), Ok(Accepted::Stored));
+                id
+            })
+            .collect();
+        // Two children of the block after the best tip, released with it, so one prune finds D
+        // dead beside 64 live tips.
+        let next = block(tip, FINALITY_DEPTH + 2, vec![]);
+        for k in 0..2 {
+            let child = sibling(next.header.id(), FINALITY_DEPTH + 3, k);
+            live.push(child.header.id());
+            assert_eq!(manager.accept(child, NOW), Ok(Accepted::Orphaned));
+        }
+
+        assert_eq!(manager.accept(next, NOW), Ok(Accepted::Stored));
+        let live: HashSet<BlockId> = live.into_iter().collect();
+        assert_eq!(manager.store.tips(), &live);
+    }
+
+    #[test]
+    fn an_arrival_and_the_orphan_it_releases_are_both_stored_before_pruning() {
+        let (mut manager, _) = max_tips();
+        // A 65th tip tying the rest, which the fork cap would drop if it ran before the orphan
+        // waiting on it was stored.
+        let x = sibling(GENESIS_ID, 1, MAX_TIPS as u64);
+        let c = block(x.header.id(), 2, vec![]);
+        let c_id = c.header.id();
+        assert_eq!(manager.accept(c, NOW), Ok(Accepted::Orphaned));
+
+        assert_eq!(manager.accept(x, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.best, c_id);
+    }
+
+    #[test]
+    fn the_heavier_of_two_released_chains_wins_whichever_was_held_first() {
+        // Empty blocks on `first`, each on the one before, up to height `top`.
+        let chain = |first: Arc<Block>, top: u64| {
+            let mut blocks = vec![first];
+            for height in blocks[0].header.height + 1..=top {
+                let parent = blocks.last().unwrap().header.id();
+                blocks.push(block(parent, height, vec![]));
+            }
+            blocks
+        };
+        let main = chain(block(GENESIS_ID, 1, vec![]), 4);
+        // S and T wait on block 4. S's tip puts the horizon at 10, above their fork point, and
+        // T's alone would put it at 6, above S's first block, so pruning between the two chains
+        // would let the one stored first drop the other.
+        let s = chain(sibling(main[3].header.id(), 5, 0), FINALITY_DEPTH + 10);
+        let t = chain(sibling(main[3].header.id(), 5, 1), FINALITY_DEPTH + 6);
+        for (name, first, second) in [("S", &s, &t), ("T", &t, &s)] {
+            let mut manager = ChainManager::new();
+            for block in &main[..3] {
+                assert_eq!(manager.accept(Arc::clone(block), NOW), Ok(Accepted::Stored));
+            }
+            for block in first.iter().chain(second) {
+                let outcome = manager.accept(Arc::clone(block), NOW);
+                assert_eq!(outcome, Ok(Accepted::Orphaned), "{name} held first");
+            }
+
+            let outcome = manager.accept(Arc::clone(&main[3]), NOW);
+            assert_eq!(outcome, Ok(Accepted::Stored), "{name} held first");
+            let s_tip = s.last().unwrap().header.id();
+            assert_eq!(manager.best, s_tip, "{name} held first");
+            assert!(
+                t.iter()
+                    .all(|block| manager.store.get(block.header.id()).is_none()),
+                "{name} held first"
+            );
+        }
+    }
+
+    #[test]
+    fn states_are_dropped_below_the_horizon_and_blocks_below_the_oldest_its_state_keeps() {
+        let mut blocks = vec![genesis_block()];
+        for height in 1..=4 + FINALITY_DEPTH {
+            let parent = blocks.last().unwrap().header.id();
+            blocks.push(block(parent, height, vec![]));
+        }
+        // States built by hand: one made by `apply_block` keeps every block until the chain is
+        // R + 1 tall. Block 4's state has block 2 as its oldest block, as a state at height R + 2
+        // has, and `prune` reads no other state.
+        let mut states = vec![ChainState::genesis(); blocks.len()];
+        states[4].blocks = OrdMap::unit(2, Arc::clone(&blocks[2]));
+        let mut manager = ChainManager::new();
+        for (block, state) in blocks.iter().zip(states).skip(1) {
+            manager.on_new_valid_block(Arc::clone(block), state);
+        }
+
+        // The last block is best, FINALITY_DEPTH above block 4, so block 4 is at the horizon.
+        manager.prune();
+        let kept: Vec<_> = blocks[..5]
+            .iter()
+            .map(|block| manager.store.get(block.header.id()))
+            .map(|node| node.map(|node| node.state.is_some()))
+            .collect();
+        // None is a dropped block, and Some(false) one kept without its state.
+        assert_eq!(kept, [None, None, Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn dead_forks_are_dropped_before_the_blocks_below_the_horizon() {
+        let mut manager = ChainManager::new();
+        // A dead fork on genesis, and a chain whose states keep only their own block, so pruning
+        // drops genesis too: the fork has to go first, while its parent is still stored.
+        let fork = manager.on_new_valid_block(sibling(GENESIS_ID, 1, 0), ChainState::genesis());
+        let mut parent = GENESIS_ID;
+        for height in 1..=FINALITY_DEPTH + 1 {
+            let b = block(parent, height, vec![]);
+            let mut state = ChainState::genesis();
+            state.blocks = OrdMap::unit(height, Arc::clone(&b));
+            parent = manager.on_new_valid_block(b, state);
+        }
+
+        // The last block is best, FINALITY_DEPTH above block 1, so block 1 is at the horizon.
+        manager.prune();
+        assert!(manager.store.get(fork).is_none());
     }
 }
