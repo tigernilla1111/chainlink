@@ -113,8 +113,8 @@ impl ChainManager {
     /// since a child of an invalid block is invalid, and those under a block dropped below the
     /// horizon are dropped with it, unmarked. A work-list, not recursion: a chain of orphans can
     /// be as long as the pool allows. It is a stack: a block's own orphans are stored in the
-    /// order held, then the chains under them, last held first; the roadmap's item on releasing
-    /// orphans in the order held changes that. See design §4.
+    /// order held, then the chains under them, last held first. That order can decide a tie for
+    /// best until the roadmap's item giving ties to the lower block ID. See design §4.
     fn settle(&mut self, id: BlockId, ok: bool) {
         let mut settled = vec![(id, ok)];
         while let Some((parent, parent_ok)) = settled.pop() {
