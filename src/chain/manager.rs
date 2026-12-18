@@ -1,9 +1,11 @@
 //! Accepting a block. Each block ends one of five ways (design §4):
 //! - Dropped (`AlreadySeen`, `BelowHorizon`): already stored, held as an orphan or known
-//!   invalid, or on a parent below the finality horizon.
+//!   invalid, or on a parent below the finality horizon, or at or below the horizon itself on
+//!   a parent that isn't stored.
 //! - Rejected: its header fails, or its body doesn't match the header's root. Not remembered,
 //!   so the same block is checked again if it comes back.
-//! - Held (`Orphaned`): its parent is unknown, so it waits in the orphan pool.
+//! - Held (`Orphaned`): its parent is unknown and its height is above the horizon, so it waits
+//!   in the orphan pool.
 //! - Remembered as invalid: it fails against its parent, in its txs or when applied, and so
 //!   does every orphan waiting on it.
 //! - Stored (`Stored`): everything else. The best tip has the most work; on a tie, the first
@@ -44,8 +46,9 @@ pub enum Accepted {
     Orphaned,
     /// Already stored, held as an orphan or known invalid: nothing changed.
     AlreadySeen,
-    /// Its parent is below the finality horizon, where no fork the node would follow can start:
-    /// neither stored nor remembered.
+    /// Its parent is below the finality horizon, where no fork the node would follow can start,
+    /// or isn't stored while its own height is at or below the horizon: neither stored, held nor
+    /// remembered.
     BelowHorizon,
 }
 
@@ -71,13 +74,13 @@ impl ChainManager {
     }
 
     /// Drops a block already seen, then one whose header fails on its own or whose body misses
-    /// its root, without remembering it; holds one whose parent is unknown; drops one whose
-    /// parent is below the finality horizon, again without remembering it; and otherwise checks
-    /// it against its parent and its txs, applies it and stores it, does the same for the orphans
-    /// it unblocks, then prunes. `now` is the local clock in Unix seconds, read by the clock check
-    /// and the orphan age cap. A block that fails from here on, or whose parent is known invalid,
-    /// is remembered as invalid without being applied, and so is every orphan waiting on it. See
-    /// design §4 and §6.
+    /// its root, without remembering it; holds one whose parent is unknown, unless its height is
+    /// at or below the finality horizon; drops that one, and one whose parent is below the
+    /// horizon, again without remembering it; and otherwise checks it against its parent and its
+    /// txs, applies it and stores it, does the same for the orphans it unblocks, then prunes.
+    /// `now` is the local clock in Unix seconds, read by the clock check and the orphan age cap.
+    /// A block that fails from here on, or whose parent is known invalid, is remembered as
+    /// invalid without being applied, and so is every orphan waiting on it. See design §4 and §6.
     pub fn accept(&mut self, block: Arc<Block>, now: u64) -> Result<Accepted, ValidationError> {
         self.store.drop_expired_orphans(now);
         let id = block.header.id();
@@ -92,11 +95,17 @@ impl ChainManager {
         let parent = block.header.parent;
         let result = if self.store.is_invalid(parent) {
             Err(ValidationError::InvalidParent(parent))
-        } else if self.store.get(parent).is_none() {
+        } else if self.store.get(parent).is_some() {
+            self.apply_and_store(block)
+        } else if block.header.height <= self.horizon() {
+            // Never held: its parent would be below the horizon, where no block keeps a state to
+            // build on, so it can never be stored, and an old block of the best chain costs
+            // nothing to send again. The height is a safe test only here, on an arriving block:
+            // nothing has been stored since the last prune. See design §4.
+            Ok(Accepted::BelowHorizon)
+        } else {
             self.store.hold_orphan(block, now);
             return Ok(Accepted::Orphaned);
-        } else {
-            self.apply_and_store(block)
         };
         self.settle(id, result.is_ok());
         // Once per arrival, not per block: pruning between the blocks one arrival releases would
@@ -110,9 +119,9 @@ impl ChainManager {
 
     /// Marks `id` invalid if it failed, then works down through the orphans waiting on it: those
     /// under a stored block are applied and stored, those under a failed one are marked with it,
-    /// since a child of an invalid block is invalid, and those under a block dropped below the
-    /// horizon are dropped with it, unmarked. A work-list, not recursion: a chain of orphans can
-    /// be as long as the pool allows. It is a stack: a block's own orphans are stored in the
+    /// since a child of an invalid block is invalid, and those under a block dropped as
+    /// `BelowHorizon` are dropped with it, unmarked. A work-list, not recursion: a chain of orphans
+    /// can be as long as the pool allows. It is a stack: a block's own orphans are stored in the
     /// order held, then the chains under them, last held first. That order can decide a tie for
     /// best until the roadmap's item giving ties to the lower block ID. See design §4.
     fn settle(&mut self, id: BlockId, ok: bool) {
@@ -131,7 +140,7 @@ impl ChainManager {
 
     /// Drops a block whose parent has no state to build on, before any check that would
     /// remember it: the parent is below the finality horizon, or isn't stored because it was
-    /// itself dropped this way. Otherwise checks the block against its parent, height then
+    /// itself dropped as `BelowHorizon`. Otherwise checks the block against its parent, height then
     /// timestamp, and its txs on their own, then builds its state on the parent's and stores it.
     /// A failed check or apply stores nothing, and the caller remembers the block: every failure
     /// here is one that follows from the header or from txs it committed to, since the header and
@@ -186,7 +195,7 @@ impl ChainManager {
     /// a dead fork with nearly the best chain's work comes with Phase 2's fork measurements. See
     /// design §6.
     fn prune(&mut self) {
-        let horizon = self.height(self.best).saturating_sub(FINALITY_DEPTH);
+        let horizon = self.horizon();
         let at_horizon = self.ancestor_at(self.best, horizon);
 
         // A fork whose fork point is below the horizon doesn't pass through the best chain's
@@ -213,6 +222,12 @@ impl ChainManager {
         let state = state.expect("the horizon never moves down, so its block keeps its state");
         let (_, oldest) = state.blocks.get_min().expect("a state keeps its own block");
         self.store.advance_finalized(at_horizon, oldest.header.id());
+    }
+
+    /// The finality horizon: the best height less `FINALITY_DEPTH`, 0 while the chain is shorter.
+    /// See design §1.
+    fn horizon(&self) -> u64 {
+        self.height(self.best).saturating_sub(FINALITY_DEPTH)
     }
 
     /// `id`'s ancestor at `height`, or `id` itself if it is no higher. Panics if `height` is below
@@ -249,7 +264,7 @@ mod tests {
 
     use super::*;
     use crate::chain::block::{BlockHeader, Tx, TxPayload};
-    use crate::chain::store::{MAX_ORPHAN_AGE, MAX_ORPHANS_PER_PARENT};
+    use crate::chain::store::{MAX_ORPHAN_AGE, MAX_ORPHANS, MAX_ORPHANS_PER_PARENT};
     use crate::chain::types::{AccountId, Hash, Signature};
     use crate::chain::validate::merkle_root;
     use crate::chain::{DIFFICULTY, GENESIS_HEADER, MAX_TIMESTAMP_AHEAD, TX_TTL};
@@ -472,8 +487,9 @@ mod tests {
         for seed in [2, 4, 8] {
             let mut rng = StdRng::seed_from_u64(seed);
             let blocks = random_blocks(seed, 60);
-            // At most MAX_ORPHANS_PER_PARENT children each, and 60 small blocks at one clock
-            // reading, so no cap drops an orphan and the shuffled run can store every block.
+            // At most MAX_ORPHANS_PER_PARENT children each, and 60 blocks, under MAX_ORPHANS, at
+            // one clock reading, so no cap drops an orphan and the shuffled run can store every
+            // block.
             let mut children: HashMap<BlockId, usize> = HashMap::new();
             for block in &blocks {
                 *children.entry(block.header.parent).or_default() += 1;
@@ -962,6 +978,53 @@ mod tests {
 
         let at = sibling(b[1], 3, 0);
         assert_eq!(manager.accept(at, NOW), Ok(Accepted::Stored));
+    }
+
+    #[test]
+    fn a_block_at_or_below_the_horizon_on_an_unknown_parent_is_dropped_with_its_orphans() {
+        let mut manager = ChainManager::new();
+        // States that keep only their own block, so pruning drops every block below the horizon,
+        // as it drops the blocks more than R below it on a chain made through `accept`. Block 1
+        // is then an old block of the best chain that pruning dropped, on a parent pruning
+        // dropped too.
+        let mut parent = GENESIS_ID;
+        for height in 1..=FINALITY_DEPTH + 2 {
+            let b = block(parent, height, vec![]);
+            let mut state = ChainState::genesis();
+            state.blocks = OrdMap::unit(height, Arc::clone(&b));
+            parent = manager.on_new_valid_block(b, state);
+        }
+        // The last block is best, at FINALITY_DEPTH + 2, so the horizon is block 2.
+        manager.prune();
+        let old = block(GENESIS_ID, 1, vec![]);
+        let at = block(BlockId(Hash([9; 32])), 2, vec![]);
+        // One block above the horizon, so it is held, and on `at`, so it waits on it.
+        let above = block(at.header.id(), 3, vec![]);
+        assert_eq!(
+            manager.accept(Arc::clone(&above), NOW - 1),
+            Ok(Accepted::Orphaned)
+        );
+        // A full pool with `above` its oldest, so a resend that was held would push `above` out.
+        for k in 10..10 + (MAX_ORPHANS - 1) as u8 {
+            let filler = block(BlockId(Hash([k; 32])), 3, vec![]);
+            assert_eq!(manager.accept(filler, NOW), Ok(Accepted::Orphaned), "{k}");
+        }
+
+        assert_eq!(
+            manager.accept(Arc::clone(&old), NOW),
+            Ok(Accepted::BelowHorizon)
+        );
+        // Neither held nor remembered, or it would be already seen.
+        assert_eq!(manager.accept(old, NOW), Ok(Accepted::BelowHorizon));
+        // Still held, so neither send was held, even for a moment.
+        assert_eq!(
+            manager.accept(Arc::clone(&above), NOW),
+            Ok(Accepted::AlreadySeen)
+        );
+
+        assert_eq!(manager.accept(at, NOW), Ok(Accepted::BelowHorizon));
+        // Taken out of the pool with the block it waited on, or it would be already seen.
+        assert_eq!(manager.accept(above, NOW), Ok(Accepted::Orphaned));
     }
 
     #[test]

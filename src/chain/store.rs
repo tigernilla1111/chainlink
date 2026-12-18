@@ -11,13 +11,12 @@ use primitive_types::U256;
 use smallvec::SmallVec;
 
 use crate::chain::block::Block;
-use crate::chain::codec::serialize;
 use crate::chain::state::ChainState;
-use crate::chain::types::{BlockId, Hash};
+use crate::chain::types::BlockId;
 
-/// The orphan pool's cap on total encoded bytes; a node limit, which peers needn't agree on. See
-/// design §4.
-pub const MAX_ORPHAN_BYTES: usize = 16 * 1024 * 1024;
+/// How many orphans the pool holds; a node limit, which peers needn't agree on. A block is checked
+/// against `MAX_BLOCK_BYTES` before it can be held, so the pool holds at most 16 MB. See design §4.
+pub const MAX_ORPHANS: usize = 128;
 /// How many orphans may wait on one missing parent; a node limit. See design §4.
 pub const MAX_ORPHANS_PER_PARENT: usize = 4;
 /// How long an orphan waits for its parent, in seconds; a node limit. See design §4.
@@ -55,10 +54,8 @@ pub struct BlockStore {
     invalid: HashSet<BlockId>,
     /// The same IDs oldest first, for the cap.
     invalid_order: VecDeque<BlockId>,
-    /// Blocks waiting on a parent, keyed by it, each with the clock reading when it was held and
-    /// its encoded size.
-    orphans: HashMap<BlockId, Vec<(Arc<Block>, u64, usize)>>,
-    orphan_bytes: usize,
+    /// Blocks waiting on a parent, keyed by it, each with the clock reading when it was held.
+    orphans: HashMap<BlockId, Vec<(Arc<Block>, u64)>>,
     /// How many blocks have been stored, dropped ones included: the next block's `arrival`.
     arrivals: u64,
 }
@@ -83,7 +80,6 @@ impl BlockStore {
             invalid: HashSet::new(),
             invalid_order: VecDeque::new(),
             orphans: HashMap::new(),
-            orphan_bytes: 0,
             arrivals: 1,
         }
     }
@@ -225,7 +221,7 @@ impl BlockStore {
             || self
                 .orphans
                 .get(&block.header.parent)
-                .is_some_and(|held| held.iter().any(|(b, _, _)| b.header == block.header))
+                .is_some_and(|held| held.iter().any(|(b, _)| b.header == block.header))
     }
 
     pub fn is_invalid(&self, id: BlockId) -> bool {
@@ -246,14 +242,9 @@ impl BlockStore {
     }
 
     /// Holds `block` for its missing parent, at the clock reading `now`. Past
-    /// `MAX_ORPHANS_PER_PARENT` for that parent, or `MAX_ORPHAN_BYTES` for the pool, the oldest
-    /// goes first, so the new block is always held. Panics on a block that doesn't encode within
-    /// `MAX_BLOCK_BYTES`, which only a local builder can make, since decoding caps at it. See
-    /// design §4.
+    /// `MAX_ORPHANS_PER_PARENT` for that parent, or `MAX_ORPHANS` for the pool, the oldest goes
+    /// first, so the new block is always held. See design §4.
     pub fn hold_orphan(&mut self, block: Arc<Block>, now: u64) {
-        let bytes = serialize(&*block)
-            .expect("decoded within MAX_BLOCK_BYTES, or built locally within it")
-            .len();
         let parent = block.header.parent;
         if let Some(held) = self.orphans.get_mut(&parent)
             && held.len() == MAX_ORPHANS_PER_PARENT
@@ -261,78 +252,49 @@ impl BlockStore {
             let oldest = (0..held.len())
                 .min_by_key(|&i| held[i].1)
                 .expect("full, so not empty");
-            let (_, _, dropped) = held.remove(oldest);
-            self.orphan_bytes -= dropped;
+            held.remove(oldest);
         }
-        self.make_room(bytes);
-        self.orphans
-            .entry(parent)
-            .or_default()
-            .push((block, now, bytes));
-        self.orphan_bytes += bytes;
+        self.make_room();
+        self.orphans.entry(parent).or_default().push((block, now));
     }
 
     /// The orphans waiting on `parent`, released from the pool. Empty if none.
     pub fn take_orphans(&mut self, parent: BlockId) -> Vec<Arc<Block>> {
         let held = self.orphans.remove(&parent).unwrap_or_default();
-        held.into_iter()
-            .map(|(block, _, bytes)| {
-                self.orphan_bytes -= bytes;
-                block
-            })
-            .collect()
+        held.into_iter().map(|(block, _)| block).collect()
     }
 
     /// Drops the orphans held more than `MAX_ORPHAN_AGE` seconds before `now`. The manager runs it
     /// as each block arrives, the only time `chain` has a clock reading. See design §4.
     pub fn drop_expired_orphans(&mut self, now: u64) {
-        let total = &mut self.orphan_bytes;
         self.orphans.retain(|_, held| {
-            held.retain(|&(_, at, bytes)| {
-                let keep = at + MAX_ORPHAN_AGE >= now;
-                if !keep {
-                    *total -= bytes;
-                }
-                keep
-            });
+            held.retain(|&(_, at)| at + MAX_ORPHAN_AGE >= now);
             !held.is_empty()
         });
     }
 
-    /// Drops the orphans held longest until `bytes` more fit under `MAX_ORPHAN_BYTES`, sorting the
-    /// pool once; among equal clock readings, the lowest parent ID goes first, so `HashMap` order
+    /// Drops the orphan held longest if the pool is full, so one more fits. Among equal clock
+    /// readings the lowest parent ID goes first, then the first held on it, so `HashMap` order
     /// never decides.
-    fn make_room(&mut self, bytes: usize) {
-        if self.orphan_bytes + bytes <= MAX_ORPHAN_BYTES {
+    fn make_room(&mut self) {
+        if self.orphans.values().map(Vec::len).sum::<usize>() < MAX_ORPHANS {
             return;
         }
-        let mut all: Vec<(u64, Hash, usize, usize)> = self
+        let (_, parent, i) = self
             .orphans
             .iter()
             .flat_map(|(parent, held)| {
                 held.iter()
                     .enumerate()
-                    .map(move |(i, &(_, at, size))| (at, parent.0, i, size))
+                    .map(move |(i, &(_, at))| (at, parent.0, i))
             })
-            .collect();
-        all.sort_unstable();
-        let mut dropped = vec![];
-        for (_, parent, i, size) in all {
-            if self.orphan_bytes + bytes <= MAX_ORPHAN_BYTES {
-                break;
-            }
-            self.orphan_bytes -= size;
-            dropped.push((parent, i));
-        }
-        // Highest index first within each parent, so a removal doesn't shift the ones still due.
-        dropped.sort_unstable_by(|a, b| b.cmp(a));
-        for (parent, i) in dropped {
-            let parent = BlockId(parent);
-            let held = self.orphans.get_mut(&parent).expect("listed from the pool");
-            held.remove(i);
-            if held.is_empty() {
-                self.orphans.remove(&parent);
-            }
+            .min()
+            .expect("full, so not empty");
+        let parent = BlockId(parent);
+        let held = self.orphans.get_mut(&parent).expect("listed from the pool");
+        held.remove(i);
+        if held.is_empty() {
+            self.orphans.remove(&parent);
         }
     }
 }
@@ -341,12 +303,9 @@ impl BlockStore {
 mod tests {
     use std::num::NonZeroU64;
 
-    use bytes::Bytes;
-
     use super::*;
-    use crate::chain::MAX_BLOCK_BYTES;
-    use crate::chain::block::{BlockHeader, Tx, TxPayload};
-    use crate::chain::types::{AccountId, Hash, Signature};
+    use crate::chain::block::BlockHeader;
+    use crate::chain::types::Hash;
     use rand::rngs::StdRng;
     use rand::seq::IndexedRandom;
     use rand::{Rng, SeedableRng};
@@ -384,54 +343,13 @@ mod tests {
         BlockId(Hash(bytes))
     }
 
-    fn post(body_len: usize) -> Tx {
-        Tx {
-            author: AccountId([3; 32]),
-            valid_until_height: 100,
-            payload: TxPayload::CreatePost {
-                body: Bytes::from(vec![b'x'; body_len]),
-            },
-            signature: Signature::from_bytes(&[4; 64]),
-        }
-    }
-
-    /// A block on `id(0)` filled with 1 KB posts, the last one cut short so the block encodes to
-    /// exactly `MAX_BLOCK_BYTES`.
-    fn full_block() -> Block {
-        let len = |block: &Block| serialize(block).unwrap().len();
-        let mut full = Arc::unwrap_or_clone(block(id(0), 1, EASY, 0));
-        let empty = len(&full);
-        full.txs.push(post(1024));
-        let per_post = len(&full) - empty;
-        while len(&full) + per_post <= MAX_BLOCK_BYTES {
-            full.txs.push(post(1024));
-        }
-        full.txs
-            .push(post(MAX_BLOCK_BYTES - len(&full) - (per_post - 1024)));
-        assert_eq!(len(&full), MAX_BLOCK_BYTES);
-        full
-    }
-
-    /// `full` with nonce `k`, on its own missing parent `id(k)`, so the per-parent cap never
-    /// fires. The bodies are shared, so the clone is cheap.
-    fn full_orphan(full: &Block, k: u64) -> Arc<Block> {
-        Arc::new(Block {
-            header: BlockHeader {
-                parent: id(k),
-                nonce: k,
-                ..full.header.clone()
-            },
-            txs: full.txs.clone(),
-        })
-    }
-
     /// The nonces of every held orphan, sorted.
     fn held(store: &BlockStore) -> Vec<u64> {
         let mut nonces: Vec<_> = store
             .orphans
             .values()
             .flatten()
-            .map(|(block, _, _)| block.header.nonce)
+            .map(|(block, _)| block.header.nonce)
             .collect();
         nonces.sort_unstable();
         nonces
@@ -586,23 +504,19 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_holds_max_orphan_bytes_and_drops_the_oldest_past_it() {
-        const FULL_BLOCKS: u64 = (MAX_ORPHAN_BYTES / MAX_BLOCK_BYTES) as u64;
-        assert_eq!(MAX_ORPHAN_BYTES % MAX_BLOCK_BYTES, 0);
-        let full = full_block();
+    fn the_pool_holds_max_orphans_and_drops_the_oldest_past_it() {
+        let last = MAX_ORPHANS as u64;
         let mut store = BlockStore::new(genesis(), state());
-        for k in 1..=FULL_BLOCKS {
-            store.hold_orphan(full_orphan(&full, k), k);
+        // Each on its own missing parent, so the per-parent cap never fires, at its own clock
+        // reading, so the oldest is the first held, and the older on the higher parent ID, so a
+        // drop by ID would take the newest.
+        for k in 1..=last {
+            store.hold_orphan(block(id(last + 1 - k), 1, EASY, k), k);
         }
-        assert_eq!(store.orphan_bytes, MAX_ORPHAN_BYTES);
-        assert_eq!(held(&store), (1..=FULL_BLOCKS).collect::<Vec<_>>());
+        assert_eq!(held(&store), (1..=last).collect::<Vec<_>>());
 
-        store.hold_orphan(full_orphan(&full, FULL_BLOCKS + 1), FULL_BLOCKS + 1);
-        assert_eq!(store.orphan_bytes, MAX_ORPHAN_BYTES);
-        assert_eq!(held(&store), (2..=FULL_BLOCKS + 1).collect::<Vec<_>>());
-
-        assert_eq!(store.take_orphans(id(FULL_BLOCKS + 1)).len(), 1);
-        assert_eq!(store.orphan_bytes, MAX_ORPHAN_BYTES - MAX_BLOCK_BYTES);
+        store.hold_orphan(block(id(last + 1), 1, EASY, last + 1), last + 1);
+        assert_eq!(held(&store), (2..=last + 1).collect::<Vec<_>>());
     }
 
     #[test]
@@ -617,40 +531,6 @@ mod tests {
 
         store.hold_orphan(block(id(1), 1, EASY, 5), 5);
         assert_eq!(held(&store), [2, 3, 4, 5, 10]);
-        let size = serialize(&*block(id(1), 1, EASY, 0)).unwrap().len();
-        assert_eq!(store.orphan_bytes, 5 * size);
-    }
-
-    #[test]
-    fn the_pool_drops_several_orphans_of_one_parent_at_once() {
-        const FULL_BLOCKS: u64 = (MAX_ORPHAN_BYTES / MAX_BLOCK_BYTES) as u64;
-        let full = full_block();
-        let mut store = BlockStore::new(genesis(), state());
-        // The four small orphans are the oldest, and the pool is four small blocks short of
-        // holding one more full block, so all four must go for the last one to fit.
-        for nonce in 201..=204 {
-            store.hold_orphan(block(id(200), 1, EASY, nonce), 0);
-        }
-        for k in 1..FULL_BLOCKS {
-            store.hold_orphan(full_orphan(&full, k), k);
-        }
-
-        store.hold_orphan(full_orphan(&full, FULL_BLOCKS), FULL_BLOCKS);
-        assert_eq!(held(&store), (1..=FULL_BLOCKS).collect::<Vec<_>>());
-        assert!(!store.orphans.contains_key(&id(200)));
-        assert_eq!(store.orphan_bytes, MAX_ORPHAN_BYTES);
-    }
-
-    #[test]
-    fn expired_orphans_give_back_their_bytes() {
-        let mut store = BlockStore::new(genesis(), state());
-        store.hold_orphan(block(id(1), 1, EASY, 1), 0);
-        let kept = block(id(2), 1, EASY, 2);
-        store.hold_orphan(Arc::clone(&kept), 10);
-
-        store.drop_expired_orphans(MAX_ORPHAN_AGE + 1);
-        assert_eq!(held(&store), [2]);
-        assert_eq!(store.orphan_bytes, serialize(&*kept).unwrap().len());
     }
 
     #[test]
