@@ -15,7 +15,7 @@ If the code and the docs disagree, fix whichever is wrong in the same PR.
 cargo run
 ```
 
-Starts a single node on a random local port. The prototype in `src/` is being replaced by Phase 0.
+Starts a single node on a random local port. The node in `main.rs` and `network.rs` is still the prototype; Phase 2's two-node item replaces it.
 
 ## Roadmap
 
