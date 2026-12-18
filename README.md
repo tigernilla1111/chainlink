@@ -45,11 +45,11 @@ One branch and PR per item. Tick it when it merges.
 
 **Phase 2: two nodes talking**
 
-- [ ] Permissioned miners: only miners in an approved set can make blocks ([decisions](docs/decisions.md#decided)). Test: a block from a miner outside the set is rejected, and so is one whose proof of its miner fails.
+- [ ] Permissioned miners: only miners in an approved set can make blocks ([decisions](docs/decisions.md#decided)). The miner proof is checked at step 2, before a block can be held as an orphan (design §4), so only approved miners can fill or flush the orphan pool. Test: a block from a miner outside the set is rejected and never held as an orphan, even with real work, and so is one whose proof of its miner fails; an honest orphan outlasts 128 mined orphans from outside the set.
 - [ ] Two local nodes mine, gossip, post, comment, delete, and read
 - [ ] Per-block difficulty retargeting from recent block times. Decide whether the finality horizon counts work or blocks: with work it never falls; with blocks it falls when the best tip moves to a heavier, shorter fork, and `prune` never rebuilds a state it dropped (design §1, §9). Test: in a simulation where hashrate jumps 10× up or down, block time is back within 10% of 30 s after one window of blocks; a block with any other difficulty is rejected and not remembered as invalid, and a header below a minimum difficulty is rejected before it can be held as an orphan; the best tip has the most work, not the greatest height.
 - [ ] Measure fork rate and fork depth, and set `FINALITY_DEPTH` from them; log a dead fork with nearly the best chain's work (design §6). A partitioned fork's first block comes back `BelowHorizon` (design §4 step 4) and the rest wait as orphans, so `prune` never sees its work; count those drops and the orphans dropped with them.
-- [ ] A node that joins late, or falls behind, syncs the last `R + FINALITY_DEPTH + 1` blocks: headers first, then bodies in height order, a window no wider than the orphan pool at a time, so syncing needs no bigger pool ([open question 6](docs/decisions.md#open)).
+- [ ] A node that joins late, or falls behind, syncs the last `R + FINALITY_DEPTH + 1` blocks: headers first, then bodies in height order, a window no wider than the orphan pool at a time, so syncing needs no bigger pool ([open question 6](docs/decisions.md#open)). An orphan whose parent is unknown starts a sync. Test: a node that missed one block ends with it and the blocks after it stored.
 
 **Phase 3: app**
 
