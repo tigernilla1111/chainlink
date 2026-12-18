@@ -227,8 +227,7 @@ pub struct BlockStore {
     tips:          HashSet<BlockId>,
     invalid:       HashSet<BlockId>,    // capped, oldest dropped first
     invalid_order: VecDeque<BlockId>,   // the same IDs oldest first, for the cap
-    orphans:       HashMap<BlockId, Vec<(Arc<Block>, u64, usize)>>,   // keyed by the missing parent; when each was held, its encoded size
-    orphan_bytes:  usize,
+    orphans:       HashMap<BlockId, Vec<(Arc<Block>, u64)>>,   // keyed by the missing parent; when each was held
     arrivals:      u64,                 // how many blocks have been stored
 }
 
@@ -249,12 +248,14 @@ Checks run cheapest first so bad blocks are rejected early, with one exception: 
 |---|---|---|
 | 1 | Already seen? | Stored, held as an orphan or known-invalid → drop |
 | 2 | Header on its own, body against it | `difficulty` equals the fixed difficulty and the header hash is at most `U256::MAX / difficulty` (§3), timestamp not too far ahead of the local clock (checked after PoW), size limits, then the txs' merkle root equals `tx_root` |
-| 3 | Parent known? | No → hold as orphan |
+| 3 | Parent known? | No → drop if the block's height is at or below the horizon, else hold as orphan |
 | 4 | Parent usable? | Invalid → mark invalid. Below the horizon → drop |
 | 5 | Header vs parent | Height is parent + 1 (the store checks it before step 7, since `apply_block` asserts it), timestamp after the median of the last `MEDIAN_BLOCKS` timestamps ending at the parent (fewer near genesis); the median is `sorted[n / 2]`, the upper middle for an even count |
 | 6 | Txs on their own | Format (a post or comment body is non-empty UTF-8), body size, signatures (`verify_strict`) |
 | 7 | Txs against state | Applied in block order (below), each within its height window |
 | 8 | Commit | Insert, update tips, fork choice. Pruning waits until the orphans the block released are stored too (§6) |
+
+At step 3 a block whose parent isn't stored is dropped, not held, when its own height is at or below the horizon, and it isn't remembered. It can never be stored: a block goes on a parent that has a state, and only blocks from the horizon up have one (§1). The best chain's old blocks are the usual case, and anyone can send them again at no cost: with the best tip at 20,190 the horizon is 20,166 and block 6 is the lowest kept (§6), so block 5, sent again, names a parent that isn't stored and is dropped, where held it would take one of the pool's 128 places for up to 60 s. On a parent the node has never seen, with the best tip at 26, a block at height 2 is dropped and one at height 3 is held. The height is tested only as a block arrives, when nothing has been stored since the last prune.
 
 At step 4 a parent is below the horizon when it has no state, that is, when it was below the horizon at the last prune (§6), not when its height is below the horizon now: while one arrival's orphans are stored, the horizon can rise past a parent that keeps its state until the prune. For example, when block 4 releases §6's chains S and T and all of T is stored before S's second block, the horizon rises to 6, past S's first block at height 5, but that block keeps its state, so the rest of S is stored on it.
 
@@ -273,7 +274,7 @@ A tx meets these checks, and the step 6 ones, at up to three moments: on arrival
 
 **What gets remembered as invalid.** Only failures that follow from the header, or from txs that match its `tx_root`: a failed header-vs-parent check, or a tx breaking a rule. A body that doesn't match `tx_root` may be a peer's doing, and a timestamp ahead of the local clock may just be early, so those blocks can be tried again. A header with the wrong difficulty or too little work isn't remembered either: checking it again costs the one hash that looking up its ID would, and remembering it would let anyone push real entries out of the set for free. `tx_root` uses a merkle tree that never duplicates a leaf, so two different tx lists can't share a root, and its leaves cover the signatures, so a peer can't swap one under an unchanged root. The set holds 4,096 IDs, oldest dropped first ([decisions](decisions.md)).
 
-**Orphans** (blocks whose parent hasn't arrived) are held keyed by the missing parent. When that parent is accepted, its orphans are processed, and theirs in turn; if it turns out invalid, they are marked invalid with it, since a child of an invalid block is invalid. If it is dropped at step 4, they are dropped with it and not remembered. For example, with the best tip at 26, a block on block 1 is dropped at step 4, and so is a block waiting on it. The pool is capped by total bytes (16 MB), count per parent (4, [decisions](decisions.md)) and age (60 s, checked as each block arrives, with the clock the caller passes), each dropping the oldest first, and step 2 makes every orphan carry real work and the body its header commits to, so a copy with a forged body can't take an honest block's place in the pool (§11).
+**Orphans** (blocks whose parent hasn't arrived) are held keyed by the missing parent. When that parent is accepted, its orphans are processed, and theirs in turn; if it turns out invalid, they are marked invalid with it, since a child of an invalid block is invalid. If it is dropped at step 3 or 4, they are dropped with it and not remembered. For example, with the best tip at 26, a block on block 1 is dropped at step 4, and so is a block waiting on it. The pool is capped by count (128 blocks, 16 MB when all are full, [decisions](decisions.md)), count per parent (4, [decisions](decisions.md)) and age (60 s, checked as each block arrives, with the clock the caller passes), each dropping the oldest first, and step 2 makes every orphan carry real work and the body its header commits to, so a copy with a forged body can't take an honest block's place in the pool (§11).
 
 ## 5. Fork choice and reorg
 
@@ -492,7 +493,7 @@ One mutex for now. If reads end up waiting on validation, move to one writer tas
 
 | Attack | Defence | When |
 |---|---|---|
-| Flood of orphans | Orphan pool caps; orphans must carry real PoW | Now |
+| Flood of orphans | Orphan pool caps; orphans must carry real PoW; a block arriving at or below the horizon on a parent that isn't stored is dropped, not held (§4) | Now |
 | Resending invalid blocks | Remember invalid block IDs, capped | Now |
 | Getting an honest block marked invalid | Remember only failures that follow from the header or its `tx_root`, whose leaves cover the signatures | Now |
 | Forged body shadowing an honest block | Root checked before a block is held, so a held orphan carries the body its header commits to | Now |
