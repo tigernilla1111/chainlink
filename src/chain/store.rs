@@ -29,9 +29,6 @@ pub struct BlockNode {
     pub block: Arc<Block>,
     /// Parent's `total_work` + this block's work.
     pub total_work: U256,
-    /// How many blocks were stored before this one, so of two blocks the lower was seen first.
-    /// See design §6.
-    pub arrival: u64,
     pub children: SmallVec<[BlockId; 2]>,
     /// The state after this block, or None below the finality horizon. See design §6.
     pub state: Option<ChainState>,
@@ -56,8 +53,6 @@ pub struct BlockStore {
     invalid_order: VecDeque<BlockId>,
     /// Blocks waiting on a parent, keyed by it, each with the clock reading when it was held.
     orphans: HashMap<BlockId, Vec<(Arc<Block>, u64)>>,
-    /// How many blocks have been stored, dropped ones included: the next block's `arrival`.
-    arrivals: u64,
 }
 
 impl BlockStore {
@@ -70,7 +65,6 @@ impl BlockStore {
             id,
             block: genesis,
             total_work,
-            arrival: 0,
             children: SmallVec::new(),
             state: Some(state),
         };
@@ -80,7 +74,6 @@ impl BlockStore {
             invalid: HashSet::new(),
             invalid_order: VecDeque::new(),
             orphans: HashMap::new(),
-            arrivals: 1,
         }
     }
 
@@ -125,12 +118,10 @@ impl BlockStore {
                 id,
                 block,
                 total_work,
-                arrival: self.arrivals,
                 children: SmallVec::new(),
                 state: Some(state),
             },
         );
-        self.arrivals += 1;
         Ok(id)
     }
 

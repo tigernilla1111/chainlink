@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct Hash(pub [u8; 32]);
 
 /// SHA-256 of the serialized header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub Hash);
 
 /// SHA-256 of the bytes the author signed.

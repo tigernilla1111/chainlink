@@ -7,9 +7,9 @@ How a socialchain node works. The reasons behind these choices are in [decisions
 Terms used throughout:
 
 - **Tip:** a block with no children yet. Each fork has one.
-- **Best chain:** the chain ending at the tip with the most total work. On a tie, the tip seen first.
+- **Best chain:** the chain ending at the tip with the most total work. On a tie, the tip with the lower ID (§5).
 - **Fork point:** the last block two chains have in common.
-- **Reorg:** switching the best chain to a different fork because it now has more work. For example, two miners both find block 101, and the next block lands on the one this node wasn't following.
+- **Reorg:** switching the best chain to a different fork because it now has more work, or the same work and a lower tip ID. For example, two miners both find block 101, and the next block lands on the one this node wasn't following.
 - **Finality horizon:** `best.height − FINALITY_DEPTH`. The node never reorgs to a fork whose fork point is below it.
 - **`R`:** how many blocks a post and its thread live (§8).
 
@@ -161,13 +161,12 @@ pub struct BlockNode {
     pub id:         BlockId,
     pub block:      Arc<Block>,
     pub total_work: U256,                 // parent's total_work + this block's work
-    pub arrival:    u64,                  // how many blocks were stored before it
     pub children:   SmallVec<[BlockId; 2]>,
     pub state:      Option<ChainState>,   // None below the finality horizon
 }
 ```
 
-A block's work is its `difficulty`, and `total_work` is the plain sum along the chain. Fork choice only looks at `total_work`. A header meets its difficulty when its hash, read as a big-endian number, is at most `U256::MAX / difficulty`, rounded down. `difficulty` is a `NonZeroU64`: a header whose difficulty bytes are zero doesn't decode.
+A block's work is its `difficulty`, and `total_work` is the plain sum along the chain. Fork choice looks at `total_work`, and at the tips' IDs only on a tie (§5). A header meets its difficulty when its hash, read as a big-endian number, is at most `U256::MAX / difficulty`, rounded down. `difficulty` is a `NonZeroU64`: a header whose difficulty bytes are zero doesn't decode.
 
 Everything that gets hashed or signed is serialized with bincode 2 (little-endian, fixed-width ints, at most `MAX_BLOCK_BYTES`, no trailing bytes). Signed bytes start with the genesis block's ID, so a tx can't be replayed on another network. Nodes keep the decoded tx, not its bytes: IDs, signatures and the merkle root are all computed by re-serializing it, so the bytes it arrived in don't matter.
 
@@ -228,7 +227,6 @@ pub struct BlockStore {
     invalid:       HashSet<BlockId>,    // capped, oldest dropped first
     invalid_order: VecDeque<BlockId>,   // the same IDs oldest first, for the cap
     orphans:       HashMap<BlockId, Vec<(Arc<Block>, u64)>>,   // keyed by the missing parent; when each was held
-    arrivals:      u64,                 // how many blocks have been stored
 }
 
 pub struct ChainManager {
@@ -283,9 +281,9 @@ fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockI
     // Computes its work, adds it to its parent's children and tips, and removes the parent from tips.
     let id = self.store.insert(block, state).expect("validated, so insert can't fail");
 
-    // Switch only on strictly more work. On a tie the first one seen wins,
-    // so the node doesn't flip back and forth between peers.
-    if self.work(id) > self.work(self.best) {
+    // Switch on more work, or on the same work and a lower ID. A tip's rank never changes and
+    // best only moves to a lower one, so the node never switches back to a tip it left.
+    if self.rank(id) < self.rank(self.best) {
         let fork_point   = self.store.find_fork_point(self.best, id).expect("both are stored");
         let disconnected = self.store.path_between(fork_point, self.best);   // fork point excluded
         let connected    = self.store.path_between(fork_point, id);
@@ -293,6 +291,11 @@ fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockI
         self.mempool.on_reorg(&disconnected, &connected);
     }
     id
+}
+
+// A tip's place among the tips, the best lowest: most work, then the lower ID.
+fn rank(&self, id: BlockId) -> (Reverse<U256>, BlockId) {
+    (Reverse(self.work(id)), id)
 }
 
 // BlockStore. None if either ID isn't stored.
@@ -304,6 +307,8 @@ fn find_fork_point(&self, mut a: BlockId, mut b: BlockId) -> Option<BlockId> {
     Some(a)
 }
 ```
+
+On a tie the tip with the lower ID wins. IDs compare as big-endian numbers, as a header's hash does against its difficulty (§3), and a block has the same ID on every node, so nodes that hold the same tips follow the same one, in whatever order the blocks reached them. For example, two miners both find block 101, with IDs starting `000001` and `000002`: a node that stored `000002…` first switches to `000001…` when it arrives, a reorg with no more work behind it, and a node that stored `000001…` first stays on it.
 
 The new tip's state was already built when its block was validated, so switching is just changing `best`. Txs from disconnected blocks go back into the mempool unless the new best tip's `seen_txs` has them, since the same tx can be in both forks (§3), and txs in connected blocks leave it. A plain extension is the same call with nothing disconnected.
 
@@ -329,7 +334,7 @@ What happens to a tx that the old best included, depending on whether the new be
 Once an arriving block is stored, with every orphan it released (§4), `prune` does three things:
 
 1. **Drops dead forks.** Switching to a fork replaces every best-chain block after its fork point. The node never replaces more than `FINALITY_DEPTH` blocks, so a fork whose fork point is below the horizon can never win, however long it grows.
-2. **Caps the number of forks.** If more than `MAX_TIPS` remain, the ones with the least work go first, since they're the least likely to win. On a tie the one seen last goes. For example, with 64 forks tracked, a 65th with the same work as the weakest is dropped as it arrives, while a 65th with more work stays and the last seen of the weakest goes.
+2. **Caps the number of forks.** If more than `MAX_TIPS` remain, the ones with the least work go first, since they're the least likely to win. On a tie the one with the highest ID goes, since it would lose the tie for best (§5). For example, with 64 forks tracked, when a 65th arrives with the same work as the weakest, the highest ID among it and the weakest goes, and when a 65th arrives with more work, it stays and the highest ID of the weakest goes.
 3. **Moves the finalized point up.** Snapshots below the horizon are dropped, and so are blocks more than `R` below it.
 
 For example, with the best tip at 100 and `FINALITY_DEPTH` = 24, the horizon is 76:
@@ -352,7 +357,7 @@ flowchart LR
 
 | Fork | Fork point | Switching would replace | Kept? |
 |---|---|---|---|
-| A | 98 | 2 blocks (99–100) | Yes. A ties the best chain, and the tip seen first wins ties, so one more block on A makes it best. |
+| A | 98 | 2 blocks (99–100) | Yes. A ties the best chain and has the higher tip ID, so one more block on A makes it best. |
 | B | 70 | 30 blocks (71–100) | No. That's more than 24, so the node will never switch to B, even though B has 25 blocks since its fork point and A has only 2. |
 
 Forks die as the chain grows. If A hasn't pulled ahead by the time the best tip reaches 123, the horizon passes 98 and A is dropped too.
@@ -370,11 +375,8 @@ fn prune(&mut self) {
     let (mut live, dead): (Vec<_>, Vec<_>) = self.store.tips.iter()
         .partition(|&&t| self.ancestor_at(t, horizon) == at_horizon);
 
-    // 2. Too many forks: keep the MAX_TIPS with the most work, the ones seen first on a tie.
-    live.sort_by_cached_key(|&t| {
-        let node = &self.store.nodes[&t];
-        (Reverse(node.total_work), node.arrival)   // best sorts first
-    });
+    // 2. Too many forks: keep the MAX_TIPS that rank first (§5).
+    live.sort_by_cached_key(|&t| self.rank(t));   // best sorts first
     for tip in dead.into_iter().chain(live.into_iter().skip(MAX_TIPS)) {
         self.store.drop_branch(tip);
     }
