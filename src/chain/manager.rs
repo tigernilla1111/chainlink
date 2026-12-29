@@ -8,8 +8,8 @@
 //!   in the orphan pool.
 //! - Remembered as invalid: it fails against its parent, in its txs or when applied, and so
 //!   does every orphan waiting on it.
-//! - Stored (`Stored`): everything else. The best tip has the most work; on a tie, the first
-//!   seen wins.
+//! - Stored (`Stored`): everything else. The best tip has the most work; on a tie, the lower
+//!   block ID wins.
 //!
 //! A reorg only changes `best`; nothing is undone. Once an arrival is stored, with the orphans
 //! it released, pruning drops the forks that can never win, the weakest forks past `MAX_TIPS`,
@@ -121,9 +121,7 @@ impl ChainManager {
     /// under a stored block are applied and stored, those under a failed one are marked with it,
     /// since a child of an invalid block is invalid, and those under a block dropped as
     /// `BelowHorizon` are dropped with it, unmarked. A work-list, not recursion: a chain of orphans
-    /// can be as long as the pool allows. It is a stack: a block's own orphans are stored in the
-    /// order held, then the chains under them, last held first. That order can decide a tie for
-    /// best until the roadmap's item giving ties to the lower block ID. See design §4.
+    /// can be as long as the pool allows. See design §4.
     fn settle(&mut self, id: BlockId, ok: bool) {
         let mut settled = vec![(id, ok)];
         while let Some((parent, parent_ok)) = settled.pop() {
@@ -175,21 +173,28 @@ impl ChainManager {
         .collect()
     }
 
-    /// Stores the block and makes it the best tip only on strictly more work, so the tip seen
-    /// first wins a tie. See design §5.
+    /// Stores the block and makes it the best tip if it has more work than the best, or the same
+    /// work and a lower ID. See design §5.
     fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockId {
         let id = self
             .store
             .insert(block, state)
             .expect("validated, so insert can't fail");
-        if self.work(id) > self.work(self.best) {
+        if self.rank(id) < self.rank(self.best) {
             self.best = id;
         }
         id
     }
 
-    /// Drops the forks that can never win, then the weakest forks past `MAX_TIPS`, the one seen
-    /// last on a tie, then the states below the horizon and the blocks more than `R` below it. A
+    /// A block's place in fork choice's order, the best lowest: most work first, then the lower
+    /// ID. Fork choice and the fork cap both go by it, so the cap never drops the best tip. See
+    /// design §5 and §6.
+    fn rank(&self, id: BlockId) -> (Reverse<U256>, BlockId) {
+        (Reverse(self.work(id)), id)
+    }
+
+    /// Drops the forks that can never win, then the weakest forks past `MAX_TIPS`, the highest ID
+    /// on a tie, then the states below the horizon and the blocks more than `R` below it. A
     /// dropped state is never rebuilt, which is safe while the horizon never moves down: every
     /// block has the same work, so the best height only rises, until Phase 2's retarget. Logging
     /// a dead fork with nearly the best chain's work comes with Phase 2's fork measurements. See
@@ -207,11 +212,7 @@ impl ChainManager {
             .tips()
             .iter()
             .partition(|&&tip| self.ancestor_at(tip, horizon) == at_horizon);
-        // Most work first, then first seen, so `best` sorts first and is never past the cap.
-        live.sort_by_cached_key(|&tip| {
-            let node = self.store.get(tip).expect("a tip is stored");
-            (Reverse(node.total_work), node.arrival)
-        });
+        live.sort_by_cached_key(|&tip| self.rank(tip));
         for tip in dead.into_iter().chain(live.into_iter().skip(MAX_TIPS)) {
             self.store.drop_branch(tip);
         }
@@ -354,17 +355,18 @@ mod tests {
     /// Accepts a tree block by block: each goes on the last one 85 times in 100, which makes the
     /// best chain taller than FINALITY_DEPTH, else on any stored block at or above the horizon,
     /// the only blocks a new one is stored on. `check` runs on genesis alone and after each
-    /// accept, with every ID so far in order. Returns how often the best tip moved to a fork and
-    /// how often a new tip tied the best's work.
+    /// accept, with every ID so far in order. Returns how often the best tip moved to a fork with
+    /// more work, how often a new tip tied the best's work and took its place, and how often one
+    /// tied it and didn't.
     fn random_tree(
         seed: u64,
         n: usize,
         mut check: impl FnMut(&ChainManager, &[BlockId]),
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut manager = ChainManager::new();
         let mut ids = vec![GENESIS_ID];
-        let (mut reorgs, mut ties) = (0, 0);
+        let (mut reorgs, mut won, mut lost) = (0, 0, 0);
         check(&manager, &ids);
         for k in 1..=n as u64 {
             let parent = if rng.random_bool(0.85) {
@@ -388,8 +390,10 @@ mod tests {
             let (before, before_work) = (manager.best, manager.work(manager.best));
             let outcome = manager.accept(block, NOW);
             assert_eq!(outcome, Ok(Accepted::Stored), "seed {seed}, block {k}");
-            ties += (manager.work(id) == before_work) as usize;
-            reorgs += (manager.best != before && parent != before) as usize;
+            let tied = manager.work(id) == before_work;
+            reorgs += (!tied && manager.best != before && parent != before) as usize;
+            won += (tied && manager.best == id) as usize;
+            lost += (tied && manager.best != id) as usize;
             ids.push(id);
             check(&manager, &ids);
         }
@@ -401,7 +405,7 @@ mod tests {
             ids.iter().any(|&id| manager.store.get(id).is_none()),
             "seed {seed} never dropped a fork"
         );
-        (reorgs, ties)
+        (reorgs, won, lost)
     }
 
     /// Accepts an empty block on `parent` at each of `heights` in turn, each on the one before.
@@ -421,19 +425,14 @@ mod tests {
             .collect()
     }
 
-    /// A manager tracking `MAX_TIPS` children of genesis, the first of them the best tip, and
-    /// their IDs in the order seen.
-    fn max_tips() -> (ChainManager, Vec<BlockId>) {
-        let mut manager = ChainManager::new();
-        let ids = (0..MAX_TIPS as u64)
-            .map(|k| {
-                let b = sibling(GENESIS_ID, 1, k);
-                let id = b.header.id();
-                assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
-                id
-            })
+    /// `MAX_TIPS + 1` blocks on `parent`, lowest ID first: one more tip of equal work than the
+    /// fork cap keeps.
+    fn tied_tips(parent: BlockId, height: u64) -> Vec<Arc<Block>> {
+        let mut blocks: Vec<_> = (0..=MAX_TIPS as u64)
+            .map(|k| sibling(parent, height, k))
             .collect();
-        (manager, ids)
+        blocks.sort_by_key(|block| block.header.id());
+        blocks
     }
 
     /// From `id` down to block 1, both included.
@@ -447,26 +446,30 @@ mod tests {
     }
 
     #[test]
-    fn best_is_the_first_seen_tip_with_the_most_work() {
+    fn best_is_the_lowest_id_tip_with_the_most_work() {
         for seed in 0..3 {
-            let (reorgs, ties) = random_tree(seed, 150, |manager, ids| {
+            let (reorgs, won, lost) = random_tree(seed, 150, |manager, ids| {
                 let n = ids.len() - 1;
                 let tips = manager.store.tips();
                 let most = tips.iter().map(|&t| manager.work(t)).max().unwrap();
-                let expected = ids
+                // The ID read as a big-endian number, not through `BlockId`'s `Ord`, which the code
+                // uses. See design §5.
+                let expected = tips
                     .iter()
-                    .find(|&&id| tips.contains(&id) && manager.work(id) == most);
+                    .filter(|&&t| manager.work(t) == most)
+                    .min_by_key(|t| U256::from_big_endian(&t.0.0));
                 assert_eq!(Some(&manager.best), expected, "seed {seed}, {n} blocks");
             });
-            assert!(reorgs > 0, "seed {seed} never reorged");
-            assert!(ties > 0, "seed {seed} never tied");
+            assert!(reorgs > 0, "seed {seed} never reorged on more work");
+            assert!(won > 0, "seed {seed}: no new tip won a tie");
+            assert!(lost > 0, "seed {seed}: no new tip lost a tie");
         }
     }
 
     #[test]
     fn best_state_matches_a_replay_along_the_best_chain() {
         for seed in 0..3 {
-            let (reorgs, _) = random_tree(seed, 150, |manager, ids| {
+            let (reorgs, ..) = random_tree(seed, 150, |manager, ids| {
                 let n = ids.len() - 1;
                 let store = &manager.store;
                 let replayed = ancestors(store, manager.best)
@@ -484,7 +487,7 @@ mod tests {
 
     #[test]
     fn any_arrival_order_gives_the_same_tree_and_best_tip() {
-        for seed in [2, 4, 8] {
+        for seed in [22, 57, 191] {
             let mut rng = StdRng::seed_from_u64(seed);
             let blocks = random_blocks(seed, 60);
             // At most MAX_ORPHANS_PER_PARENT children each, and 60 blocks, under MAX_ORPHANS, at
@@ -513,17 +516,19 @@ mod tests {
                 in_order.height(in_order.best) <= FINALITY_DEPTH,
                 "seed {seed}: the tree is taller than FINALITY_DEPTH"
             );
-            // Every block has the same work, so a tie would make the best tip depend on arrival
-            // order; these seeds have none.
-            assert_eq!(
-                in_order
-                    .store
-                    .tips()
-                    .iter()
-                    .filter(|&&t| in_order.work(t) == in_order.work(in_order.best))
-                    .count(),
-                1,
-                "seed {seed}: the best tip ties another"
+            // Every block has the same work, so the tips at the best height tie, and the best isn't
+            // the first of them in delivery order, so a tie that went to the tip stored first would
+            // end the in-order run on another tip. If a fixture change breaks this, pick other
+            // seeds.
+            let best_work = in_order.work(in_order.best);
+            let first_tied = blocks
+                .iter()
+                .map(|block| block.header.id())
+                .find(|&id| in_order.store.tips().contains(&id) && in_order.work(id) == best_work)
+                .expect("the best tip is one of the blocks");
+            assert_ne!(
+                first_tied, in_order.best,
+                "seed {seed}: the best is the first tied tip delivered in order"
             );
 
             let mut shuffled = blocks.clone();
@@ -1028,35 +1033,37 @@ mod tests {
     }
 
     #[test]
-    fn the_fork_cap_drops_the_least_work_tip_and_the_last_seen_on_a_tie() {
-        let (mut manager, e) = max_tips();
+    fn the_fork_cap_drops_the_least_work_tip_and_the_highest_id_on_a_tie() {
+        let mut manager = ChainManager::new();
+        let a = block(GENESIS_ID, 1, vec![]);
+        let light = sibling(GENESIS_ID, 1, 0);
+        let s = tied_tips(a.header.id(), 2);
+        let ids: Vec<BlockId> = s.iter().map(|block| block.header.id()).collect();
         let tips = |ids: &[BlockId]| ids.iter().copied().collect::<HashSet<_>>();
-        assert_eq!(manager.store.tips(), &tips(&e));
+        // Not the highest ID of the 65, so a cap that looked at IDs before work would keep `light`
+        // and drop a tied tip. If a fixture change breaks this, give `light` another number.
+        assert!(light.header.id() < ids[MAX_TIPS]);
 
-        // A 65th tip with the same work as the rest: the last seen goes, which is the new one.
-        let tied = sibling(GENESIS_ID, 1, MAX_TIPS as u64);
-        assert_eq!(manager.accept(tied, NOW), Ok(Accepted::Stored));
-        assert_eq!(manager.store.tips(), &tips(&e));
+        // `light` is accepted before all of them, and the 64th block on `a` makes a 65th tip: the
+        // one with the least work goes, whenever it arrived.
+        for block in [a, light].into_iter().chain(s[1..].iter().cloned()) {
+            assert_eq!(manager.accept(block, NOW), Ok(Accepted::Stored));
+        }
+        assert_eq!(manager.store.tips(), &tips(&ids[1..]));
 
-        // Two children of the best tip. The first takes its place among the tips; the second is a
-        // 65th tip with more work than the 63 at height 1, so the last seen of those goes.
-        let f = sibling(e[0], 2, 0);
-        let f_id = f.header.id();
-        let g = sibling(e[0], 2, 1);
-        let g_id = g.header.id();
-        assert_eq!(manager.accept(f, NOW), Ok(Accepted::Stored));
-        assert_eq!(manager.accept(g, NOW), Ok(Accepted::Stored));
-        let kept = [&e[1..MAX_TIPS - 1], &[f_id, g_id]].concat();
-        assert_eq!(manager.store.tips(), &tips(&kept));
+        // A 65th tip with the same work as the rest and the lowest ID of them, accepted last: the
+        // highest ID goes, though it arrived before.
+        assert_eq!(manager.accept(Arc::clone(&s[0]), NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.store.tips(), &tips(&ids[..MAX_TIPS]));
     }
 
     #[test]
     fn dead_forks_are_dropped_before_the_fork_cap_counts_tips() {
         let mut manager = ChainManager::new();
         let b = extend(&mut manager, GENESIS_ID, 1..=FINALITY_DEPTH + 1);
-        let (tip, under_tip) = (*b.last().unwrap(), b[b.len() - 2]);
-        // D, a fork on block 1 as tall as the best tip, seen before 62 more children of the block
-        // under that tip: 64 tips of equal work, so a cap that counted D would drop the last of
+        let (tip, two_under) = (*b.last().unwrap(), b[b.len() - 3]);
+        // D, a fork on block 1 as tall as the best tip, and 62 children of the block two under
+        // that tip, each with less work than D: 64 tips, so a cap that counted D would drop one of
         // those children, not D.
         let d = sibling(b[0], 2, 0);
         let d_id = d.header.id();
@@ -1064,7 +1071,7 @@ mod tests {
         extend(&mut manager, d_id, 3..=FINALITY_DEPTH + 1);
         let mut live: Vec<BlockId> = (1..MAX_TIPS as u64 - 1)
             .map(|k| {
-                let child = sibling(under_tip, FINALITY_DEPTH + 1, k);
+                let child = sibling(two_under, FINALITY_DEPTH, k);
                 let id = child.header.id();
                 assert_eq!(manager.accept(child, NOW), Ok(Accepted::Stored));
                 id
@@ -1086,10 +1093,14 @@ mod tests {
 
     #[test]
     fn an_arrival_and_the_orphan_it_releases_are_both_stored_before_pruning() {
-        let (mut manager, _) = max_tips();
-        // A 65th tip tying the rest, which the fork cap would drop if it ran before the orphan
-        // waiting on it was stored.
-        let x = sibling(GENESIS_ID, 1, MAX_TIPS as u64);
+        let mut manager = ChainManager::new();
+        let mut tied = tied_tips(GENESIS_ID, 1);
+        // A 65th tip tying the rest, with the highest ID of them, so the fork cap would drop it if
+        // it ran before the orphan waiting on it was stored.
+        let x = tied.pop().unwrap();
+        for block in tied {
+            assert_eq!(manager.accept(block, NOW), Ok(Accepted::Stored));
+        }
         let c = block(x.header.id(), 2, vec![]);
         let c_id = c.header.id();
         assert_eq!(manager.accept(c, NOW), Ok(Accepted::Orphaned));
