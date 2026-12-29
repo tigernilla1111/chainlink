@@ -54,7 +54,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <path d="M30,340 H1090" class="rule"/>
 <rect x="30" y="348" width="1060" height="24" rx="4" fill="#fbefff"/>
 <text x="42" y="364" class="h" style="fill:#8250df">Needs the chain state or mempool</text>
-<text x="296.8" y="364" class="m">arrival does only the ID lookups, and does them first</text>
+<text x="296.8" y="364" class="m">arrival does only the ID lookups, before the signature; it also needs room in the mempool</text>
 <text x="42" y="390">Not in mempool</text>
 <circle cx="540" cy="386" r="6" fill="#8250df"/>
 <path d="M30,400 H1090" class="rule"/>
@@ -86,7 +86,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <rect x="664" y="566" width="152" height="62" rx="8" class="gray"/>
 <text x="740" y="586" class="h" text-anchor="middle">Skipped</text>
 <text x="740" y="604" text-anchor="middle">stays in the mempool,</text>
-<text x="740" y="619" text-anchor="middle">tried on the next tip</text>
+<text x="740" y="619" text-anchor="middle">tried by the next build</text>
 <rect x="864" y="566" width="152" height="62" rx="8" class="bad"/>
 <text x="940" y="586" class="h" text-anchor="middle">Block rejected</text>
 <text x="940" y="604" text-anchor="middle">and marked invalid,</text>

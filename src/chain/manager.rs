@@ -11,30 +11,38 @@
 //! - Stored (`Stored`): everything else. The best tip has the most work; on a tie, the lower
 //!   block ID wins.
 //!
-//! A reorg only changes `best`; nothing is undone. Once an arrival is stored, with the orphans
-//! it released, pruning drops the forks that can never win, the weakest forks past `MAX_TIPS`,
-//! the states below the horizon and the blocks more than `R` below it. The mempool comes with
-//! the roadmap's mempool and block building item. See design §4, §5 and §6.
+//! A reorg only changes which tip is `best`; no state is undone. Once an arrival is stored, with
+//! the orphans it released, the mempool is handed the blocks the best chain left, if the best
+//! tip moved, and pruning drops the forks that can never win, the weakest forks past `MAX_TIPS`,
+//! the states below the horizon and the blocks more than `R` below it. A tx that arrives on its
+//! own waits in the mempool, and `build_candidate` picks a block's txs from it on the best tip.
+//! See design §4, §5, §6 and §7.
 
 use std::cmp::Reverse;
 use std::sync::Arc;
 
 use primitive_types::U256;
 
-use crate::chain::block::Block;
+use crate::chain::block::{Block, Tx};
+use crate::chain::mempool::{Mempool, MempoolEntry, MempoolError};
 use crate::chain::state::{ChainState, TxError, apply_block};
 use crate::chain::store::{BlockNode, BlockStore, StoreError};
 use crate::chain::types::BlockId;
-use crate::chain::validate::{BlockError, check_header, check_parent, check_root, check_txs};
-use crate::chain::{FINALITY_DEPTH, GENESIS_ID, MEDIAN_BLOCKS, genesis_block};
+use crate::chain::validate::{
+    BlockError, check_header, check_parent, check_root, check_tx, check_txs,
+};
+use crate::chain::{FINALITY_DEPTH, GENESIS_ID, MAX_BLOCK_BYTES, MEDIAN_BLOCKS, genesis_block};
 
 /// How many forks the node tracks at once; a node limit, which peers needn't agree on. See
 /// design §1 and §6.
 pub const MAX_TIPS: usize = 64;
+/// What a block with no txs encodes to: the 96-byte header and the 8-byte count of its txs.
+const EMPTY_BLOCK_BYTES: usize = 96 + 8;
 
 pub struct ChainManager {
     store: BlockStore,
     best: BlockId,
+    mempool: Mempool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,6 +68,8 @@ pub enum ValidationError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Tx(#[from] TxError),
+    #[error(transparent)]
+    Mempool(#[from] MempoolError),
     #[error("parent {0:?} is known invalid")]
     InvalidParent(BlockId),
 }
@@ -70,6 +80,7 @@ impl ChainManager {
         Self {
             store: BlockStore::new(genesis_block(), ChainState::genesis()),
             best: GENESIS_ID,
+            mempool: Mempool::new(),
         }
     }
 
@@ -77,11 +88,13 @@ impl ChainManager {
     /// its root, without remembering it; holds one whose parent is unknown, unless its height is
     /// at or below the finality horizon; drops that one, and one whose parent is below the
     /// horizon, again without remembering it; and otherwise checks it against its parent and its
-    /// txs, applies it and stores it, does the same for the orphans it unblocks, then prunes.
-    /// `now` is the local clock in Unix seconds, read by the clock check and the orphan age cap.
-    /// A block that fails from here on, or whose parent is known invalid, is remembered as
-    /// invalid without being applied, and so is every orphan waiting on it. See design §4 and §6.
+    /// txs, applies it and stores it, does the same for the orphans it unblocks, tells the mempool
+    /// if the best tip moved, then prunes. `now` is the local clock in Unix seconds, read by the
+    /// clock check and the orphan age cap. A block that fails from here on, or whose parent is
+    /// known invalid, is remembered as invalid without being applied, and so is every orphan
+    /// waiting on it. See design §4, §5 and §6.
     pub fn accept(&mut self, block: Arc<Block>, now: u64) -> Result<Accepted, ValidationError> {
+        let old_best = self.best;
         self.store.drop_expired_orphans(now);
         let id = block.header.id();
         if self.store.has_seen(id, &block) {
@@ -112,9 +125,78 @@ impl ChainManager {
         // let the order they were held in, not their work, decide which chain is kept. See
         // design §6.
         if result == Ok(Accepted::Stored) {
+            // Before the prune, which can drop the blocks the best chain left. See design §5.
+            if self.best != old_best {
+                self.on_best_change(old_best);
+            }
             self.prune();
         }
         result
+    }
+
+    /// Holds a tx that arrived on its own until a block includes it or it expires. Refuses, as an
+    /// error and with the mempool unchanged, a tx too big to encode, one already held, one the best
+    /// tip has seen, one outside its height window at the best height + 1, one the mempool has no
+    /// room for and one that fails `check_tx`, in that order. `Ok` means held, so the caller may
+    /// relay it. See design §7.
+    pub fn submit_tx(&mut self, tx: Tx) -> Result<(), ValidationError> {
+        let entry = MempoolEntry::new(tx)?;
+        let id = entry.id;
+        if self.mempool.contains(id) {
+            return Err(MempoolError::Duplicate(id).into());
+        }
+        if self.best_state().seen_txs.contains(&id) {
+            return Err(TxError::Replay(id).into());
+        }
+        let height = self.height(self.best) + 1;
+        if !entry.tx.in_window(height) {
+            return Err(TxError::OutOfWindow {
+                tx: id,
+                valid_until_height: entry.tx.valid_until_height,
+                height,
+            }
+            .into());
+        }
+        if !self.mempool.has_room(entry.size) {
+            return Err(MempoolError::Full(id).into());
+        }
+        check_tx(&entry.tx)?;
+        self.mempool.insert(entry);
+        Ok(())
+    }
+
+    /// The txs for a block on the best tip: the mempool's, oldest first, each applied to the tip's
+    /// state advanced one height, so a tx can rely on an earlier one and the block passes
+    /// `apply_block`. One that would take the block past `MAX_BLOCK_BYTES`, or that fails, is left
+    /// out and stays in the mempool for a later build. The caller adds the header. See design §7.
+    pub fn build_candidate(&self) -> Vec<Tx> {
+        let mut state = self.best_state().advanced();
+        let mut size = EMPTY_BLOCK_BYTES;
+        let mut txs = vec![];
+        for entry in self.mempool.iter() {
+            if size + entry.size > MAX_BLOCK_BYTES {
+                continue;
+            }
+            if state.apply_tx(&entry.tx).is_ok() {
+                size += entry.size;
+                txs.push(entry.tx.clone());
+            }
+        }
+        txs
+    }
+
+    /// Moves the mempool from `old_best` to the best tip. The blocks from their fork point up to
+    /// `old_best` are the ones the best chain left; a plain extension leaves none. See design §5.
+    fn on_best_change(&mut self, old_best: BlockId) {
+        let fork_point = self
+            .store
+            .find_fork_point(old_best, self.best)
+            .expect("both are stored");
+        let disconnected = self.store.path_between(fork_point, old_best);
+        let state = self.store.get(self.best).expect("stored").state.as_ref();
+        let state = state.expect("the best tip is at or above the horizon, so it keeps its state");
+        self.mempool
+            .on_reorg(&disconnected, &state.seen_txs, state.height);
     }
 
     /// Marks `id` invalid if it failed, then works down through the orphans waiting on it: those
@@ -242,6 +324,11 @@ impl ChainManager {
         .id
     }
 
+    fn best_state(&self) -> &ChainState {
+        let state = self.store.get(self.best).expect("stored").state.as_ref();
+        state.expect("the best tip is at or above the horizon, so it keeps its state")
+    }
+
     fn height(&self, id: BlockId) -> u64 {
         self.store.get(id).expect("stored").block.header.height
     }
@@ -264,37 +351,91 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
-    use crate::chain::block::{BlockHeader, Tx, TxPayload};
+    use crate::chain::block::{BlockHeader, TxPayload};
+    use crate::chain::codec::serialize;
+    use crate::chain::mempool::MAX_MEMPOOL_BYTES;
     use crate::chain::store::{MAX_ORPHAN_AGE, MAX_ORPHANS, MAX_ORPHANS_PER_PARENT};
-    use crate::chain::types::{AccountId, Hash, Signature};
+    use crate::chain::types::{AccountId, CommentId, Hash, PostId, Signature, TxId};
     use crate::chain::validate::merkle_root;
-    use crate::chain::{DIFFICULTY, GENESIS_HEADER, MAX_TIMESTAMP_AHEAD, TX_TTL};
+    use crate::chain::{
+        DIFFICULTY, GENESIS_HEADER, MAX_BODY_BYTES, MAX_TIMESTAMP_AHEAD, R, TX_TTL,
+    };
 
     const A: u8 = 1;
+    const B: u8 = 2;
     const NOW: u64 = 1_767_225_630; // genesis + 30 s, the clock every test passes
 
     fn key(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
     }
 
-    /// A post by `author`'s key. The body is the nonce in decimal, so every post has its own ID
-    /// and any nonce is UTF-8.
-    fn post(author: u8, valid_until_height: u64, nonce: u64) -> Tx {
+    fn signed(author: u8, valid_until_height: u64, payload: TxPayload) -> Tx {
         let mut tx = Tx {
             author: AccountId(key(author).verifying_key().to_bytes()),
             valid_until_height,
-            payload: TxPayload::CreatePost {
-                body: Bytes::from(nonce.to_string()),
-            },
+            payload,
             signature: Signature::from_bytes(&[0; 64]),
         };
         tx.signature = key(author).sign(&tx.signed_bytes());
         tx
     }
 
+    /// `tx` with a zeroed signature, which its ID doesn't cover.
+    fn zeroed(tx: &Tx) -> Tx {
+        Tx {
+            signature: Signature::from_bytes(&[0; 64]),
+            ..tx.clone()
+        }
+    }
+
+    /// A post by `author`'s key. The body is the nonce in decimal, so every post has its own ID
+    /// and any nonce is UTF-8.
+    fn post(author: u8, valid_until_height: u64, nonce: u64) -> Tx {
+        let body = Bytes::from(nonce.to_string());
+        signed(author, valid_until_height, TxPayload::CreatePost { body })
+    }
+
+    /// A post whose body is the nonce zero-padded to `len` digits: it encodes to 116 bytes plus
+    /// its body.
+    fn sized_post(nonce: u64, len: usize) -> Tx {
+        let body = Bytes::from(format!("{nonce:0len$}"));
+        signed(A, 1 + TX_TTL, TxPayload::CreatePost { body })
+    }
+
+    /// A comment on `post`, its body the nonce in decimal.
+    fn reply(
+        author: u8,
+        valid_until_height: u64,
+        post: PostId,
+        reply_to: Option<CommentId>,
+        nonce: u64,
+    ) -> Tx {
+        let payload = TxPayload::CreateComment {
+            post,
+            reply_to,
+            body: Bytes::from(nonce.to_string()),
+        };
+        signed(author, valid_until_height, payload)
+    }
+
+    /// The mempool's tx IDs, oldest first.
+    fn mempool_ids(manager: &ChainManager) -> Vec<TxId> {
+        manager.mempool.iter().map(|entry| entry.id).collect()
+    }
+
+    /// Post 0, counted by the mempool as `size` bytes whatever it encodes to, so one entry can fill
+    /// it. A block built from it would be sized wrong.
+    fn filler(size: usize) -> MempoolEntry {
+        MempoolEntry {
+            size,
+            ..MempoolEntry::new(post(A, 1 + TX_TTL, 0)).unwrap()
+        }
+    }
+
     /// A header on `parent` at `height` committing to `txs`, a second a block: after its parent
     /// chain's median, and within `MAX_TIMESTAMP_AHEAD` of `NOW` up to height 162 (`NOW` is
     /// genesis + 30, and `MAX_TIMESTAMP_AHEAD` is 132), where the trees here reach at most 150.
+    /// The `R`-tall chain goes higher and passes its own clock.
     fn header(parent: BlockId, height: u64, txs: &[Tx]) -> BlockHeader {
         BlockHeader {
             parent,
@@ -423,6 +564,107 @@ mod tests {
                 parent
             })
             .collect()
+    }
+
+    /// Stores an empty, unmined block on the best tip at each of `heights`, with nothing checked or
+    /// pruned. In a debug build `R` blocks take about 1.1 s this way and 8.5 s through `accept`,
+    /// 4.9 s of that mining.
+    fn extend_unchecked(manager: &mut ChainManager, heights: std::ops::RangeInclusive<u64>) {
+        for height in heights {
+            let block = Arc::new(Block {
+                header: header(manager.best, height, &[]),
+                txs: vec![],
+            });
+            let state = apply_block(manager.best_state(), &block).unwrap();
+            manager.on_new_valid_block(block, state);
+        }
+    }
+
+    /// Random steps on one manager: 40 times in 100 a tx arrives, new or a copy of one made before;
+    /// 35 in 100, or while genesis is the best tip, a built block lands on the best tip; else a
+    /// block with some of the last 8 txs made, and sometimes one of its own, lands beside the best
+    /// tip and ties it. `check` runs after each step with the ID of every tx in the best chain's
+    /// blocks, taken from the blocks and not from `seen_txs`. Returns how many txs were in both
+    /// forks of a reorg, and how many arrived after the best chain included them.
+    fn random_pool(
+        seed: u64,
+        steps: usize,
+        mut check: impl FnMut(&ChainManager, &HashSet<TxId>, usize),
+    ) -> (usize, usize) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut manager = ChainManager::new();
+        let mut made: Vec<Tx> = vec![];
+        let mut block_txs: HashMap<BlockId, Vec<TxId>> = HashMap::new();
+        let mut chain: Vec<BlockId> = vec![];
+        let mut included: HashSet<TxId> = HashSet::new();
+        let (mut in_both, mut late) = (0, 0);
+        for step in 0..steps {
+            let roll = rng.random_range(0..100);
+            if roll < 40 {
+                let tx = if made.is_empty() || rng.random_bool(0.75) {
+                    made.push(post(A, 1 + TX_TTL, made.len() as u64));
+                    made.last().unwrap()
+                } else {
+                    made.choose(&mut rng).unwrap()
+                };
+                late += included.contains(&tx.id()) as usize;
+                // A copy may be held, included or, made for a fork's block, new to the node.
+                let _ = manager.submit_tx(tx.clone());
+            } else {
+                let best = manager.best;
+                let on_best = roll < 75 || best == GENESIS_ID;
+                let block = if on_best {
+                    block(best, manager.height(best) + 1, manager.build_candidate())
+                } else {
+                    let parent = manager.store.get(best).unwrap().block.header.parent;
+                    // The parent's chain is the best chain less its tip.
+                    let below: HashSet<TxId> = chain[1..]
+                        .iter()
+                        .flat_map(|id| block_txs[id].iter().copied())
+                        .collect();
+                    let mut txs: Vec<Tx> = made[made.len().saturating_sub(8)..]
+                        .iter()
+                        .filter(|tx| !below.contains(&tx.id()) && rng.random_bool(0.5))
+                        .cloned()
+                        .collect();
+                    if rng.random_bool(0.3) {
+                        made.push(post(A, 1 + TX_TTL, made.len() as u64));
+                        txs.push(made.last().unwrap().clone());
+                    }
+                    block(parent, manager.height(best), txs)
+                };
+                let ids = block.txs.iter().map(Tx::id).collect();
+                block_txs.insert(block.header.id(), ids);
+                let outcome = manager.accept(block, NOW);
+                // A fork's block can be the same as one made before.
+                assert!(
+                    outcome == Ok(Accepted::Stored)
+                        || (!on_best && outcome == Ok(Accepted::AlreadySeen)),
+                    "seed {seed}, step {step}: {outcome:?}"
+                );
+
+                let old_chain = chain;
+                chain = ancestors(&manager.store, manager.best);
+                included = chain
+                    .iter()
+                    .flat_map(|id| block_txs[id].iter().copied())
+                    .collect();
+                in_both += old_chain
+                    .iter()
+                    .filter(|id| !chain.contains(id))
+                    .flat_map(|id| &block_txs[id])
+                    .filter(|tx| included.contains(tx))
+                    .count();
+            }
+            check(&manager, &included, step);
+        }
+        // Too short for a `seen_txs` entry to have expired, so `included` is what the best tip's
+        // must hold.
+        assert!(
+            manager.height(manager.best) <= TX_TTL,
+            "seed {seed}: the chain is taller than TX_TTL"
+        );
+        (in_both, late)
     }
 
     /// `MAX_TIPS + 1` blocks on `parent`, lowest ID first: one more tip of equal work than the
@@ -1193,5 +1435,354 @@ mod tests {
         // The last block is best, FINALITY_DEPTH above block 1, so block 1 is at the horizon.
         manager.prune();
         assert!(manager.store.get(fork).is_none());
+    }
+
+    #[test]
+    fn a_built_block_fills_max_block_bytes_exactly_and_leaves_out_a_tx_one_byte_over() {
+        let mut manager = ChainManager::new();
+        // An empty block is 104 bytes and each of these posts 1,140, so 1,008 of the 131,072 are
+        // left: `over` is a byte bigger than that.
+        let mut expected: Vec<Tx> = (0..114).map(|k| sized_post(k, MAX_BODY_BYTES)).collect();
+        let over = sized_post(114, 893);
+        // Fits, but fails without `over`, so it gets in only if `over` was applied before it was
+        // sized, and `fits` stays out if a tx that fails still counts towards the size.
+        let needs_over = reply(B, 1 + TX_TTL, over.id(), None, 1);
+        let fits = sized_post(115, 892);
+        for tx in expected.iter().chain([&over, &needs_over, &fits]) {
+            assert_eq!(manager.submit_tx(tx.clone()), Ok(()));
+        }
+        expected.push(fits);
+
+        let built = manager.build_candidate();
+        assert_eq!(built, expected);
+        let b = block(GENESIS_ID, 1, built);
+        assert_eq!(serialize(&*b).unwrap().len(), MAX_BLOCK_BYTES);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        assert_eq!(mempool_ids(&manager), [over.id(), needs_over.id()]);
+    }
+
+    #[test]
+    fn a_reply_is_built_r_blocks_after_its_post_and_not_one_block_later() {
+        let mut manager = ChainManager::new();
+        let p = post(A, 1 + TX_TTL, 1);
+        let b = block(GENESIS_ID, 1, vec![p.clone()]);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        extend_unchecked(&mut manager, 2..=R);
+
+        // Both replies are in their window at R, R + 1 and R + 2, so only P's age can keep one out
+        // of a block.
+        let c1 = reply(B, R + TX_TTL, p.id(), None, 1);
+        assert_eq!(manager.submit_tx(c1.clone()), Ok(()));
+        let built = manager.build_candidate();
+        assert_eq!(built, [c1]);
+        let b = block(manager.best, R + 1, built);
+        let now = GENESIS_HEADER.timestamp + R + 1;
+        assert_eq!(manager.accept(b, now), Ok(Accepted::Stored));
+
+        // Held: arrival doesn't look at a reply's post.
+        let c2 = reply(B, R + TX_TTL, p.id(), None, 2);
+        assert_eq!(manager.submit_tx(c2.clone()), Ok(()));
+        let built = manager.build_candidate();
+        assert_eq!(built, []);
+        let b = block(manager.best, R + 2, built);
+        assert_eq!(manager.accept(b, now), Ok(Accepted::Stored));
+        assert_eq!(mempool_ids(&manager), [c2.id()]);
+    }
+
+    #[test]
+    fn arrival_keeps_a_tx_at_either_end_of_its_window_and_refuses_one_past_it() {
+        let mut manager = ChainManager::new();
+        extend(&mut manager, GENESIS_ID, 1..=2);
+        let [early, first, last, late] =
+            [2, 3, 3 + TX_TTL, 4 + TX_TTL].map(|valid_until| post(A, valid_until, 1));
+        let ids = [first.id(), last.id()];
+        let out_of_window = |tx: &Tx| {
+            Err(ValidationError::Tx(TxError::OutOfWindow {
+                tx: tx.id(),
+                valid_until_height: tx.valid_until_height,
+                height: 3,
+            }))
+        };
+        // Refused by the window though its signature is bad too, so the window comes first.
+        for (tx, outcome) in [
+            (zeroed(&early), out_of_window(&early)),
+            (first, Ok(())),
+            (last, Ok(())),
+            (zeroed(&late), out_of_window(&late)),
+        ] {
+            assert_eq!(manager.submit_tx(tx), outcome);
+        }
+        assert_eq!(mempool_ids(&manager), ids);
+    }
+
+    #[test]
+    fn a_block_is_built_with_txs_at_both_ends_of_their_window() {
+        let mut manager = ChainManager::new();
+        let tip = extend(&mut manager, GENESIS_ID, 1..=2)[1];
+        let txs = [post(A, 3, 1), post(A, 3 + TX_TTL, 2)];
+        for tx in &txs {
+            assert_eq!(manager.submit_tx(tx.clone()), Ok(()));
+        }
+
+        let built = manager.build_candidate();
+        assert_eq!(built, txs);
+        let b = block(tip, 3, built);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+    }
+
+    #[test]
+    fn a_tx_is_dropped_when_the_best_height_reaches_its_valid_until_height() {
+        let mut manager = ChainManager::new();
+        let tip = extend(&mut manager, GENESIS_ID, 1..=2)[1];
+        let txs = [post(A, 3, 1), post(A, 4, 2), post(A, 4, 3)];
+        for tx in &txs {
+            assert_eq!(manager.submit_tx(tx.clone()), Ok(()));
+        }
+
+        extend(&mut manager, tip, 3..=3);
+        assert_eq!(mempool_ids(&manager), [txs[1].id(), txs[2].id()]);
+    }
+
+    #[test]
+    fn a_reorg_puts_disconnected_txs_back_ahead_of_the_waiting_ones() {
+        let mut manager = ChainManager::new();
+        let b1 = extend(&mut manager, GENESIS_ID, 1..=1)[0];
+        // Each relies on the one before it, so a block takes all four only in this order.
+        let p = post(A, 1 + TX_TTL, 1);
+        let c = reply(B, 1 + TX_TTL, p.id(), None, 2);
+        let e = reply(A, 1 + TX_TTL, p.id(), Some(c.id()), 3);
+        let d = reply(B, 1 + TX_TTL, p.id(), Some(e.id()), 4);
+        let txs = [p.clone(), c.clone(), e.clone(), d.clone()];
+        let b2 = block(b1, 2, vec![p.clone(), c]);
+        let b3 = block(b2.header.id(), 3, vec![e]);
+        for block in [b2, b3] {
+            assert_eq!(manager.accept(block, NOW), Ok(Accepted::Stored));
+        }
+        assert_eq!(manager.submit_tx(d), Ok(()));
+
+        let tip = extend(&mut manager, b1, 2..=4)[2];
+        assert_eq!(mempool_ids(&manager), txs.each_ref().map(Tx::id));
+        let duplicate = MempoolError::Duplicate(p.id());
+        assert_eq!(manager.submit_tx(p), Err(duplicate.into()));
+        let built = manager.build_candidate();
+        assert_eq!(built, txs);
+        let b = block(tip, 5, built);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        assert_eq!(mempool_ids(&manager), []);
+    }
+
+    #[test]
+    fn a_disconnected_tx_is_put_back_only_if_it_is_valid_past_the_new_best_height() {
+        let mut manager = ChainManager::new();
+        let b1 = extend(&mut manager, GENESIS_ID, 1..=1)[0];
+        let (expired, valid) = (post(A, 3, 1), post(A, 4, 2));
+        let valid_id = valid.id();
+        let b = block(b1, 2, vec![expired, valid]);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+
+        // The fork's child arrives first, so one arrival takes the best tip to height 3, whichever
+        // block 2 has the lower ID.
+        let fork2 = block(b1, 2, vec![]);
+        let fork3 = block(fork2.header.id(), 3, vec![]);
+        assert_eq!(manager.accept(fork3, NOW), Ok(Accepted::Orphaned));
+        assert_eq!(manager.accept(fork2, NOW), Ok(Accepted::Stored));
+        assert_eq!(mempool_ids(&manager), [valid_id]);
+    }
+
+    #[test]
+    fn a_reorg_puts_txs_back_from_blocks_the_same_arrival_prunes() {
+        let mut manager = ChainManager::new();
+        let b1 = extend(&mut manager, GENESIS_ID, 1..=1)[0];
+        let t = post(A, 1 + TX_TTL, 1);
+        let b2 = block(b1, 2, vec![t.clone()]);
+        let b2_id = b2.header.id();
+        assert_eq!(manager.accept(b2, NOW), Ok(Accepted::Stored));
+        // Block 1 ends at the horizon, so a fork on it is as deep as a reorg goes.
+        extend(&mut manager, b2_id, 3..=FINALITY_DEPTH + 1);
+        let mut fork = vec![block(b1, 2, vec![])];
+        for height in 3..=FINALITY_DEPTH + 2 {
+            let parent = fork.last().unwrap().header.id();
+            fork.push(block(parent, height, vec![]));
+        }
+        for block in &fork[1..] {
+            let outcome = manager.accept(Arc::clone(block), NOW);
+            assert_eq!(outcome, Ok(Accepted::Orphaned));
+        }
+
+        let first = Arc::clone(&fork[0]);
+        assert_eq!(manager.accept(first, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.best, fork.last().unwrap().header.id());
+        assert!(manager.store.get(b2_id).is_none());
+        assert_eq!(mempool_ids(&manager), [t.id()]);
+    }
+
+    #[test]
+    fn a_chain_stored_and_overtaken_in_one_arrival_never_reaches_the_mempool() {
+        let b1 = block(GENESIS_ID, 1, vec![]);
+        let b2 = block(b1.header.id(), 2, vec![]);
+        // Chains A and B wait on block 2. A's chain is best for a moment whichever was held first:
+        // with B held first, A's second block passes B's first on work. A's tx is still in its
+        // window at B's tip.
+        let a3 = sibling(b2.header.id(), 3, 7);
+        let a4 = block(a3.header.id(), 4, vec![]);
+        let b3 = sibling(b2.header.id(), 3, 1);
+        let b4 = block(b3.header.id(), 4, vec![]);
+        let b5 = block(b4.header.id(), 5, vec![]);
+        let b5_id = b5.header.id();
+        let (a, b) = (vec![a3, a4], vec![b3, b4, b5]);
+        for (name, held) in [("A", [&a, &b]), ("B", [&b, &a])] {
+            let mut manager = ChainManager::new();
+            let outcome = manager.accept(Arc::clone(&b1), NOW);
+            assert_eq!(outcome, Ok(Accepted::Stored), "{name} held first");
+            for block in held.into_iter().flatten() {
+                let outcome = manager.accept(Arc::clone(block), NOW);
+                assert_eq!(outcome, Ok(Accepted::Orphaned), "{name} held first");
+            }
+
+            let outcome = manager.accept(Arc::clone(&b2), NOW);
+            assert_eq!(outcome, Ok(Accepted::Stored), "{name} held first");
+            assert_eq!(manager.best, b5_id, "{name} held first");
+            assert_eq!(mempool_ids(&manager), [], "{name} held first");
+        }
+    }
+
+    #[test]
+    fn every_block_one_arrival_connects_takes_its_txs_out_of_the_mempool() {
+        let mut manager = ChainManager::new();
+        let [t, u] = [1, 2].map(|nonce| post(A, 1 + TX_TTL, nonce));
+        for tx in [&t, &u] {
+            assert_eq!(manager.submit_tx(tx.clone()), Ok(()));
+        }
+        // The child arrives first, so its parent's arrival connects both.
+        let b1 = block(GENESIS_ID, 1, vec![t]);
+        let b2 = block(b1.header.id(), 2, vec![u]);
+        assert_eq!(manager.accept(b2, NOW), Ok(Accepted::Orphaned));
+        assert_eq!(manager.accept(b1, NOW), Ok(Accepted::Stored));
+        assert_eq!(mempool_ids(&manager), []);
+    }
+
+    #[test]
+    fn the_mempool_never_holds_a_tx_the_best_chain_includes() {
+        for seed in 0..3 {
+            let (in_both, late) = random_pool(seed, 100, |manager, included, step| {
+                let held = mempool_ids(manager);
+                assert!(
+                    held.iter().all(|id| !included.contains(id)),
+                    "seed {seed}, step {step}"
+                );
+            });
+            assert!(in_both > 0, "seed {seed}: no reorg had a tx in both forks");
+            assert!(
+                late > 0,
+                "seed {seed}: no tx arrived after a block included it"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_txs_are_errors_and_leave_the_mempool_as_it_was() {
+        let mut manager = ChainManager::new();
+        let [included, held, new] = [1, 2, 3].map(|nonce| post(A, 1 + TX_TTL, nonce));
+        // Included from the mempool, so its ID has been in there and left.
+        assert_eq!(manager.submit_tx(included.clone()), Ok(()));
+        let b = block(GENESIS_ID, 1, vec![included.clone()]);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.submit_tx(held.clone()), Ok(()));
+
+        // Encodes to 116 bytes plus its body.
+        let with_body = |len: usize| Tx {
+            payload: TxPayload::CreatePost {
+                body: Bytes::from(vec![b'x'; len]),
+            },
+            ..zeroed(&new)
+        };
+        let len = MAX_BLOCK_BYTES - 116;
+        let largest = with_body(len);
+        let largest_id = largest.id();
+        let table: [(Tx, ValidationError); 6] = [
+            // The most that encodes: sized, hashed and refused for its body.
+            (
+                largest,
+                BlockError::BodyLength {
+                    tx: largest_id,
+                    len,
+                }
+                .into(),
+            ),
+            (with_body(len + 1), MempoolError::Oversize.into()),
+            // Its signed bytes, 32 shorter, don't encode either, so `Tx::id` would panic on it.
+            (with_body(len + 33), MempoolError::Oversize.into()),
+            // Found by its ID though its signature is bad too, so the lookups come first.
+            (zeroed(&held), MempoolError::Duplicate(held.id()).into()),
+            (zeroed(&included), TxError::Replay(included.id()).into()),
+            (zeroed(&new), BlockError::BadSignature(new.id()).into()),
+        ];
+        for (tx, error) in table {
+            assert_eq!(manager.submit_tx(tx), Err(error));
+            assert_eq!(mempool_ids(&manager), [held.id()]);
+        }
+    }
+
+    #[test]
+    fn a_full_mempool_refuses_an_arriving_tx_and_keeps_what_it_holds() {
+        // The same size.
+        let [t, u] = [1, 2].map(|nonce| post(A, 1 + TX_TTL, nonce));
+        let size = serialize(&t).unwrap().len();
+        let filler_id = filler(0).id;
+
+        // Room for exactly T, and for U once a block has taken T.
+        let mut manager = ChainManager::new();
+        manager.mempool.insert(filler(MAX_MEMPOOL_BYTES - size));
+        assert_eq!(manager.submit_tx(t.clone()), Ok(()));
+        assert_eq!(mempool_ids(&manager), [filler_id, t.id()]);
+        let b = block(GENESIS_ID, 1, vec![t.clone()]);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        assert_eq!(manager.submit_tx(u.clone()), Ok(()));
+        assert_eq!(mempool_ids(&manager), [filler_id, u.id()]);
+
+        // A byte short of room for T, whose signature is bad too, so the room is checked first.
+        let mut manager = ChainManager::new();
+        manager.mempool.insert(filler(MAX_MEMPOOL_BYTES - size + 1));
+        assert_eq!(
+            manager.submit_tx(zeroed(&t)),
+            Err(MempoolError::Full(t.id()).into())
+        );
+        assert_eq!(mempool_ids(&manager), [filler_id]);
+    }
+
+    #[test]
+    fn txs_a_reorg_puts_back_go_in_past_the_cap() {
+        let mut manager = ChainManager::new();
+        let t = post(A, 1 + TX_TTL, 1);
+        let b = block(GENESIS_ID, 1, vec![t.clone()]);
+        assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        let full = filler(MAX_MEMPOOL_BYTES);
+        let filler_id = full.id;
+        manager.mempool.insert(full);
+
+        extend(&mut manager, GENESIS_ID, 1..=2);
+        assert_eq!(mempool_ids(&manager), [t.id(), filler_id]);
+        // More is held than the cap, so a room check that subtracted it from the cap would
+        // underflow.
+        let next = post(A, 1 + TX_TTL, 2);
+        let full = MempoolError::Full(next.id());
+        assert_eq!(manager.submit_tx(next), Err(full.into()));
+    }
+
+    #[test]
+    fn a_reply_that_arrived_before_its_post_is_built_one_block_after_it() {
+        let mut manager = ChainManager::new();
+        let p = post(A, 1 + TX_TTL, 1);
+        let c = reply(B, 1 + TX_TTL, p.id(), None, 2);
+        for tx in [&c, &p] {
+            assert_eq!(manager.submit_tx(tx.clone()), Ok(()));
+        }
+
+        for (height, tx) in [(1, p), (2, c)] {
+            let built = manager.build_candidate();
+            assert_eq!(built, [tx], "block {height}");
+            let b = block(manager.best, height, built);
+            assert_eq!(manager.accept(b, NOW), Ok(Accepted::Stored));
+        }
     }
 }

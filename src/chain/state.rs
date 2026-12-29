@@ -87,7 +87,7 @@ impl ChainState {
     /// The state one block later, at height `h`, before any tx: posts from block `h − R − 1`
     /// age out with their threads, and the `seen_txs` entries from block `h − TX_TTL − 1`
     /// expire. See design §8.
-    fn advanced(&self) -> Self {
+    pub fn advanced(&self) -> Self {
         let mut state = self.clone();
         state.height += 1;
         let h = state.height;
@@ -131,7 +131,7 @@ impl ChainState {
 
     /// Applies one tx at this state's height. Everything is checked before anything is written,
     /// so a failed tx leaves the state as it was. See design §4.
-    fn apply_tx(&mut self, tx: &Tx) -> Result<(), TxError> {
+    pub fn apply_tx(&mut self, tx: &Tx) -> Result<(), TxError> {
         let id = tx.id();
         let height = self.height;
         if !tx.in_window(height) {

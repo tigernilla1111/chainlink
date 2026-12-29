@@ -113,8 +113,9 @@ pub fn check_txs(block: &Block) -> Result<(), BlockError> {
     block.txs.iter().try_for_each(check_tx)
 }
 
-/// Format, body size and signature of one tx. Deletes have no body.
-fn check_tx(tx: &Tx) -> Result<(), BlockError> {
+/// Format, body size and signature of one tx. Deletes have no body. Panics on a tx too big for a
+/// block, as `Tx::id` does, so size a loose tx first. See design §4, step 6.
+pub fn check_tx(tx: &Tx) -> Result<(), BlockError> {
     if let Some(body) = tx.body() {
         if !(1..=MAX_BODY_BYTES).contains(&body.len()) {
             return Err(BlockError::BodyLength {

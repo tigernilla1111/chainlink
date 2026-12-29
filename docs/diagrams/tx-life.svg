@@ -33,7 +33,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text x="342.0" y="146" text-anchor="middle">dropped if its ID is in</text>
 <text x="342.0" y="162" text-anchor="middle">the mempool or the best</text>
 <text x="342.0" y="178" text-anchor="middle">tip's seen_txs, or its</text>
-<text x="342.0" y="194" text-anchor="middle">signature or window fails</text>
+<text x="342.0" y="194" text-anchor="middle">signature or window fails,</text>
+<text x="342.0" y="210" text-anchor="middle">or the mempool is full</text>
 <rect x="466" y="100" width="188" height="120" rx="8" class="box"/>
 <text x="560.0" y="124" class="h" text-anchor="middle">3. Mempool</text>
 <text x="560.0" y="146" text-anchor="middle">stored and relayed</text>
@@ -43,8 +44,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <text x="778.0" y="124" class="h" text-anchor="middle">4. Miner builds a block</text>
 <text x="778.0" y="146" text-anchor="middle">the miner tries T against</text>
 <text x="778.0" y="162" text-anchor="middle">its tip's state; if it</text>
-<text x="778.0" y="178" text-anchor="middle">fails, it is retried</text>
-<text x="778.0" y="194" text-anchor="middle">on the next block</text>
+<text x="778.0" y="178" text-anchor="middle">fails, the next build</text>
+<text x="778.0" y="194" text-anchor="middle">tries it again</text>
 <rect x="902" y="100" width="188" height="120" rx="8" class="good"/>
 <text x="996.0" y="124" class="h" text-anchor="middle">5. Accepted in block h</text>
 <text x="996.0" y="146" text-anchor="middle">seen_txs gains T</text>
