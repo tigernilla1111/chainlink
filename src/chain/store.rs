@@ -204,6 +204,19 @@ impl BlockStore {
         Some(a)
     }
 
+    /// The blocks from `to` down to just above `from`, newest first; none if they are the same
+    /// block. Panics unless `to` is stored and `from` is on its chain. See design §5.
+    pub fn path_between(&self, from: BlockId, to: BlockId) -> Vec<Arc<Block>> {
+        let mut path = vec![];
+        let mut id = to;
+        while id != from {
+            let node = self.nodes.get(&id).expect("`from` is on `to`'s chain");
+            path.push(Arc::clone(&node.block));
+            id = node.block.header.parent;
+        }
+        path
+    }
+
     /// Whether the block `id` names is stored, held as an orphan or known invalid. The caller has
     /// hashed the header already. See design §4, step 1.
     pub fn has_seen(&self, id: BlockId, block: &Block) -> bool {

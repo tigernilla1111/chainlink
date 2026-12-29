@@ -251,7 +251,7 @@ Checks run cheapest first so bad blocks are rejected early, with one exception: 
 | 5 | Header vs parent | Height is parent + 1 (the store checks it before step 7, since `apply_block` asserts it), timestamp after the median of the last `MEDIAN_BLOCKS` timestamps ending at the parent (fewer near genesis); the median is `sorted[n / 2]`, the upper middle for an even count |
 | 6 | Txs on their own | Format (a post or comment body is non-empty UTF-8), body size, signatures (`verify_strict`) |
 | 7 | Txs against state | Applied in block order (below), each within its height window |
-| 8 | Commit | Insert, update tips, fork choice. Pruning waits until the orphans the block released are stored too (§6) |
+| 8 | Commit | Insert, update tips, fork choice. Telling the mempool (§5) and pruning (§6) wait until the orphans the block released are stored too |
 
 At step 3 a block whose parent isn't stored is dropped, not held, when its own height is at or below the horizon, and it isn't remembered. It can never be stored: a block goes on a parent that has a state, and only blocks from the horizon up have one (§1). The best chain's old blocks are the usual case, and anyone can send them again at no cost: with the best tip at 20,190 the horizon is 20,166 and block 6 is the lowest kept (§6), so block 5, sent again, names a parent that isn't stored and is dropped, where held it would take one of the pool's 128 places for up to 60 s. On a parent the node has never seen, with the best tip at 26, a block at height 2 is dropped and one at height 3 is held. The height is tested only as a block arrives, when nothing has been stored since the last prune.
 
@@ -284,13 +284,17 @@ fn on_new_valid_block(&mut self, block: Arc<Block>, state: ChainState) -> BlockI
     // Switch on more work, or on the same work and a lower ID. A tip's rank never changes and
     // best only moves to a lower one, so the node never switches back to a tip it left.
     if self.rank(id) < self.rank(self.best) {
-        let fork_point   = self.store.find_fork_point(self.best, id).expect("both are stored");
-        let disconnected = self.store.path_between(fork_point, self.best);   // fork point excluded
-        let connected    = self.store.path_between(fork_point, id);
         self.best = id;
-        self.mempool.on_reorg(&disconnected, &connected);
     }
     id
+}
+
+// Once per arrival, when the block and the orphans it released are stored, if best moved.
+fn on_best_change(&mut self, old_best: BlockId) {
+    let fork_point   = self.store.find_fork_point(old_best, self.best).expect("both are stored");
+    let disconnected = self.store.path_between(fork_point, old_best);   // fork point excluded
+    let state        = self.store.nodes[&self.best].state.as_ref().expect("kept from the horizon up");
+    self.mempool.on_reorg(&disconnected, &state.seen_txs, state.height);
 }
 
 // A tip's place among the tips, the best lowest: most work, then the lower ID.
@@ -310,7 +314,7 @@ fn find_fork_point(&self, mut a: BlockId, mut b: BlockId) -> Option<BlockId> {
 
 On a tie the tip with the lower ID wins. IDs compare as big-endian numbers, as a header's hash does against its difficulty (§3), and a block has the same ID on every node, so nodes that hold the same tips follow the same one, in whatever order the blocks reached them. For example, two miners both find block 101, with IDs starting `000001` and `000002`: a node that stored `000002…` first switches to `000001…` when it arrives, a reorg with no more work behind it, and a node that stored `000001…` first stays on it.
 
-The new tip's state was already built when its block was validated, so switching is just changing `best`. Txs from disconnected blocks go back into the mempool unless the new best tip's `seen_txs` has them, since the same tx can be in both forks (§3), and txs in connected blocks leave it. A plain extension is the same call with nothing disconnected.
+The new tip's state was already built when its block was validated, so switching is just changing `best`. Txs from disconnected blocks go back into the mempool unless they have expired (§7) or the new best tip's `seen_txs` has them, since the same tx can be in both forks (§3), and txs in connected blocks leave it. A plain extension is the same call with nothing disconnected. The mempool is told once per arriving block, after the orphans it released are stored and before the prune (§6), with the best tip from before the arrival as the old one. So a chain the arrival stored and then overtook never reaches the mempool, whichever order its orphans were held in, and one arrival puts back at most `FINALITY_DEPTH` blocks' txs. For example, with the best tip at 30 and chains A (32 to 34) and B (32′ to 35′) waiting on block 31, its arrival ends with 35′ best and nothing disconnected, so A's txs aren't put in.
 
 ```mermaid
 flowchart LR
@@ -397,33 +401,41 @@ A dead fork with nearly as much work as the best chain is a warning sign, usuall
 
 ```rust
 pub struct Mempool {
-    txs:         HashMap<TxId, MempoolEntry>,
-    bytes:       usize,                             // capped
-    invalid_for: HashMap<TxId, HashSet<BlockId>>,   // tips a tx already failed on
+    txs:   VecDeque<MempoolEntry>,   // oldest first; a reorg's txs go in at the front
+    ids:   HashSet<TxId>,            // the IDs in txs
+    bytes: usize,                    // arrivals stop at MAX_MEMPOOL_BYTES
 }
 
-fn build_candidate(&mut self, tip: BlockId) -> Vec<Tx> {
-    let mut state = self.state_at(tip).advanced();   // apply_block's first step
-    let mut size = HEADER_BYTES;
+pub struct MempoolEntry {
+    pub id:   TxId,
+    pub size: usize,   // encoded length
+    pub tx:   Tx,
+}
+
+fn build_candidate(&self) -> Vec<Tx> {
+    let mut state = self.best_state().advanced();   // apply_block's first step
+    let mut size = EMPTY_BLOCK_BYTES;               // the 96-byte header and the 8-byte tx count
     let mut out = Vec::new();
-    for tx in self.mempool.iter_oldest_first() {
-        if size + tx.size() > MAX_BLOCK_BYTES || self.mempool.known_invalid(tx.id(), tip) {
+    for entry in self.mempool.iter() {              // oldest first
+        if size + entry.size > MAX_BLOCK_BYTES {
             continue;
         }
-        match state.apply_tx(tx) {
-            Ok(())  => { size += tx.size(); out.push(tx.clone()); }
-            Err(_)  => self.mempool.mark_invalid(tx.id(), tip),
+        if state.apply_tx(&entry.tx).is_ok() {
+            size += entry.size;
+            out.push(entry.tx.clone());
         }
     }
     out
 }
 ```
 
-One mempool serves all forks. Apart from the arrival checks below, a tx is checked against a fork only when a block is built on it, and a failure is remembered for that tip so the next build skips it. Those entries go when the tip gets a child, so at worst a tx waits one block.
+One mempool serves all forks. Apart from the arrival checks below, a tx is checked against a fork only when a block is built on it, which is always the best tip (§10). A tx that fails stays in the mempool and the next build tries it again.
 
-On arrival the manager drops a tx, without storing or relaying it, if its ID is already in the mempool, if its ID is in the best tip's `seen_txs`, if it fails a step 6 check, or if it is outside its height window (`in_window`) with the block height taken as the best tip's height + 1; the window's upper bound keeps a tx that never expires out of the pool. The ID checks run first, so a replay costs a lookup, not a signature check. A tx in the best tip's `seen_txs` can't go into any block built on that tip: its entry outlives the tx's `valid_until_height` (§8), and a reorg away from its block puts it back from the block itself (§5). So the mempool never holds a tx that is in the best tip's `seen_txs`. The other state checks wait for `build_candidate`, since a reply's post or a delete's target may still be in the mempool.
+Block building takes the pool oldest first. An arriving tx joins at the back, and a reorg's txs go in at the front, in the order their blocks had them: a waiting tx may rely on one of them, and none of them relies on a waiting tx. For example, post P is in block 99 and a reply to it is waiting when a reorg disconnects 99: P goes back ahead of the reply, so the next block can take both, where behind it the reply would fail on that build and wait a block.
 
-Each time the best tip changes, after `on_reorg`, txs whose `valid_until_height` is at most the new best height are dropped, since no block on it can include them. The pool is capped in bytes. An app signing against tip `t` should set `valid_until_height` to at most `t + 1 + TX_TTL − m` for a small margin `m`, so nodes up to `m` blocks behind still accept the tx.
+On arrival the manager drops a tx, without storing or relaying it, if it doesn't encode within `MAX_BLOCK_BYTES` (§3), if its ID is already in the mempool, if its ID is in the best tip's `seen_txs`, if it is outside its height window (`in_window`) with the block height taken as the best tip's height + 1, if the pool has no room for it (below), or if it fails a step 6 check; the window's upper bound keeps a tx that never expires out of the pool. Each drop is an error that names its reason, so a submitter can tell a full pool from a bad tx. The checks run in that order: the size first, since taking the ID of a tx too big for a block fails, and step 6 last, so a replay, or a tx the pool has no room for, costs a lookup, not a signature check. A tx in the best tip's `seen_txs` can't go into any block built on that tip: its entry outlives the tx's `valid_until_height` (§8), and a reorg away from its block puts it back from the block itself (§5). So the mempool never holds a tx that is in the best tip's `seen_txs`. The other state checks wait for `build_candidate`, since a reply's post or a delete's target may still be in the mempool.
+
+Each time the mempool is told of a new best tip (§5), `on_reorg` also drops the txs whose `valid_until_height` is at most the new best height, and puts no expired tx back, since no block on it can include them. Arrivals stop at 16 MB of encoded txs (`MAX_MEMPOOL_BYTES`, 128 full blocks, [decisions](decisions.md)): a tx that would take the pool past that is dropped, and nothing held is dropped to make room. For example, with 16,776,216 bytes held, a 1,000-byte tx is kept and fills the pool, and a 1,001-byte one is dropped. Txs a reorg puts back go in past the cap, at most `FINALITY_DEPTH` blocks of them per arriving block, 3 MB (§5), so a reorg never loses a tx for want of room. An app signing against tip `t` should set `valid_until_height` to at most `t + 1 + TX_TTL − m` for a small margin `m`, so nodes up to `m` blocks behind still accept the tx.
 
 The whole life of a tx, from signing to being forgotten:
 
